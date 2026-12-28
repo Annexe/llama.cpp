@@ -36,6 +36,18 @@ using to_t_nc_sycl_t = void (*)(const void * x, T * y, int64_t ne00, int64_t ne0
 typedef to_t_nc_sycl_t<sycl::half> to_fp16_nc_sycl_t;
 to_fp16_nc_sycl_t ggml_get_to_fp16_nc_sycl(ggml_type type);
 
+#if GGML_SYCL_DNNL
+bool ggml_sycl_w8a8_supports_type(ggml_type type);
+// Writes symmetric int8_t weights [M, K] and f32 scales in oneDNN ab layout [sb * M + row].
+void ggml_sycl_dequantize_to_s8_gs256(ggml_type type, const void * __restrict__ src0, bool reordered,
+                                      int8_t * __restrict__ dst_s8, float * __restrict__ dst_sc_ab,
+                                      int64_t M, int64_t K, dpct::queue_ptr stream);
+// Writes symmetric int8_t activations [N, K] and f32 scales in ab layout [n * (K/256) + sb].
+void ggml_sycl_quantize_f32_to_s8_gs256(const float * __restrict__ src,
+                                        int8_t * __restrict__ dst_s8, float * __restrict__ dst_sc_ab,
+                                        int64_t N, int64_t K, dpct::queue_ptr stream);
+#endif
+
 // ggml_fp32_to_f8_e4m3 for device code: the same steps, with the frexpf of a normal value read from its bits.
 // AOT device images have no frexpf, and the kernels that call it share an image with every ADD and REPEAT kernel
 // (binbcast.cpp), so none of those could load.
