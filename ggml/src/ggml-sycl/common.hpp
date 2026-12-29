@@ -17,6 +17,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -609,6 +610,58 @@ struct ggml_backend_sycl_context {
     }
 
     std::unordered_map<std::string, sdpa_partition> sdpa_partitions;
+
+    struct dnnl_matmul_key {
+        dnnl_engine_t eng;
+        int dev, m, n, k, at, bt, ct, deterministic, fp16;
+        dnnl_dim_t stra0, stra1, stra2, strb0, strb1, strb2, batches_a, batches_b;
+        bool operator==(const dnnl_matmul_key & o) const {
+            return eng == o.eng && dev == o.dev && m == o.m && n == o.n && k == o.k &&
+                   at == o.at && bt == o.bt && ct == o.ct && deterministic == o.deterministic &&
+                   fp16 == o.fp16 &&
+                   stra0 == o.stra0 && stra1 == o.stra1 && stra2 == o.stra2 &&
+                   strb0 == o.strb0 && strb1 == o.strb1 && strb2 == o.strb2 &&
+                   batches_a == o.batches_a && batches_b == o.batches_b;
+        }
+    };
+    struct dnnl_matmul_hash {
+        size_t operator()(const dnnl_matmul_key & key) const {
+            size_t h = std::hash<const void *>{}(key.eng);
+            auto mix = [&](int64_t v) { h ^= std::hash<int64_t>{}(v) + 0x9e3779b9 + (h << 6) + (h >> 2); };
+            mix(key.dev); mix(key.m); mix(key.n); mix(key.k);
+            mix(key.at); mix(key.bt); mix(key.ct); mix(key.deterministic); mix(key.fp16);
+            mix(key.stra0); mix(key.stra1); mix(key.stra2);
+            mix(key.strb0); mix(key.strb1); mix(key.strb2);
+            mix(key.batches_a); mix(key.batches_b);
+            return h;
+        }
+    };
+    struct dnnl_s8_matmul_key {
+        dnnl_engine_t eng;
+        int dev, m, n, k;
+        bool operator==(const dnnl_s8_matmul_key & o) const {
+            return eng == o.eng && dev == o.dev && m == o.m && n == o.n && k == o.k;
+        }
+    };
+    struct dnnl_s8_matmul_hash {
+        size_t operator()(const dnnl_s8_matmul_key & key) const {
+            size_t h = std::hash<const void *>{}(key.eng);
+            auto mix = [&](int v) { h ^= std::hash<int>{}(v) + 0x9e3779b9 + (h << 6) + (h >> 2); };
+            mix(key.dev); mix(key.m); mix(key.n); mix(key.k);
+            return h;
+        }
+    };
+    struct dnnl_matmul_entry {
+        dnnl::matmul::primitive_desc pd;
+        dnnl::matmul prim;
+        size_t scratchpad_bytes;
+    };
+
+    // Declared after engine_map/stream_map so C++ reverse member destruction tears down
+    // cached primitives before their owning dnnl::engine.
+    std::mutex dnnl_gemm_cache_mtx;
+    std::unordered_map<dnnl_matmul_key, dnnl_matmul_entry, dnnl_matmul_hash> dnnl_gemm_cache;
+    std::unordered_map<dnnl_s8_matmul_key, dnnl_matmul_entry, dnnl_s8_matmul_hash> dnnl_s8_gemm_cache;
 #endif
 
     // pool

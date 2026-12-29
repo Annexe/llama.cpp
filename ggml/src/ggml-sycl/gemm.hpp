@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 
 extern int g_ggml_sycl_dnn_deterministic;
 
@@ -62,28 +63,54 @@ public:
         dnnl::memory::dims b_strides = { strb2 * rb, strb2, strb0, strb1 };
         const auto b_in_md = dnnl::memory::desc(b_dims, bt, b_strides);
 
-        dnnl::memory::dims   c_dims    = { outer, std::max(ra, rb), m, n };
-        dnnl::memory::dims   c_strides = { m * n * std::max(ra, rb), m * n, 1, m };
-        const auto c_md    = dnnl::memory::desc(c_dims, ct, c_strides);
-        dnnl::primitive_attr primitive_attr;
-        primitive_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-        if (g_ggml_sycl_dnn_deterministic) { primitive_attr.set_deterministic(true); }
+        const ggml_backend_sycl_context::dnnl_matmul_key key{
+            eng.get(), ctx.device, m, n, k,
+            static_cast<int>(at), static_cast<int>(bt), static_cast<int>(ct),
+            g_ggml_sycl_dnn_deterministic != 0 ? 1 : 0,
+            g_ggml_sycl_fp16 != 0 ? 1 : 0,
+            stra0, stra1, stra2, strb0, strb1, strb2, batches_a, batches_b
+        };
 
-        if (g_ggml_sycl_fp16) {
-            primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
+        std::optional<ggml_backend_sycl_context::dnnl_matmul_entry> entry;
+        {
+            std::lock_guard<std::mutex> lock(ctx.dnnl_gemm_cache_mtx);
+            auto it = ctx.dnnl_gemm_cache.find(key);
+            if (it != ctx.dnnl_gemm_cache.end()) {
+                entry = it->second;
+            }
+        }
+        if (!entry) {
+            const dnnl_dim_t batch_c = std::max(ra, rb);
+            dnnl::memory::dims c_dims    = { outer, batch_c, m, n };
+            dnnl::memory::dims c_strides = { (dnnl_dim_t) m * n * batch_c, (dnnl_dim_t) m * n, 1, m };
+            const auto c_md = dnnl::memory::desc(c_dims, ct, c_strides);
+            dnnl::primitive_attr primitive_attr;
+            primitive_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+            if (g_ggml_sycl_dnn_deterministic) { primitive_attr.set_deterministic(true); }
+
+            if (g_ggml_sycl_fp16) {
+                primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
+            }
+            auto matmul_pd = dnnl::matmul::primitive_desc(eng, a_in_md, b_in_md, c_md, primitive_attr);
+            ggml_backend_sycl_context::dnnl_matmul_entry e{ matmul_pd, dnnl::matmul(matmul_pd), matmul_pd.scratchpad_desc().get_size() };
+            {
+                std::lock_guard<std::mutex> lock(ctx.dnnl_gemm_cache_mtx);
+                if (ctx.dnnl_gemm_cache.size() >= 512) {
+                    ctx.dnnl_gemm_cache.clear();
+                }
+                ctx.dnnl_gemm_cache.emplace(key, e);
+            }
+            entry = std::move(e);
         }
 
         auto a_mem = dnnl::memory(a_in_md, eng, const_cast<void*>(a));
         auto b_mem = dnnl::memory(b_in_md, eng, const_cast<void*>(b));
-        auto matmul_pd = dnnl::matmul::primitive_desc(eng, a_in_md, b_in_md, c_md, primitive_attr);
-        auto c_mem = dnnl::memory(matmul_pd.dst_desc(), eng, c);
+        auto c_mem = dnnl::memory(entry->pd.dst_desc(), eng, c);
 
-        const auto scratchpad_md = matmul_pd.scratchpad_desc();
+        const auto scratchpad_md = entry->pd.scratchpad_desc();
         ggml_sycl_pool_alloc<uint8_t> scratchpad(ctx.pool());
-        void * scratchpad_ptr = scratchpad_md.get_size() > 0 ? scratchpad.alloc(scratchpad_md.get_size()) : nullptr;
+        void * scratchpad_ptr = entry->scratchpad_bytes > 0 ? scratchpad.alloc(entry->scratchpad_bytes) : nullptr;
         auto scratchpad_mem = dnnl::memory(scratchpad_md, eng, scratchpad_ptr);
-
-        auto matmul_prim = dnnl::matmul(matmul_pd);
 
         std::unordered_map<int, dnnl::memory> matmul_args;
         matmul_args.insert({ DNNL_ARG_SRC, a_mem });
@@ -92,7 +119,7 @@ public:
         matmul_args.insert({ DNNL_ARG_DST, c_mem });
         matmul_args.insert({ DNNL_ARG_SCRATCHPAD, scratchpad_mem });
 
-        matmul_prim.execute(stream, matmul_args);
+        entry->prim.execute(stream, matmul_args);
     }
 
     static void row_gemm(ggml_backend_sycl_context & ctx, int m, int n, int k,
