@@ -333,6 +333,9 @@ ggml_tensor * llama_model_dflash::get_tok_embd(const llm_graph_context & g, cons
     if (model.tok_embd) {
         return model.tok_embd;
     }
+    if (g.shared_tok_embd) {
+        return g.shared_tok_embd;
+    }
     GGML_ASSERT(g.cparams.ctx_other != nullptr);
     const auto * model_other = llama_get_model(g.cparams.ctx_other);
 
@@ -345,11 +348,26 @@ ggml_tensor * llama_model_dflash::get_lm_head(const llm_graph_context & g, const
     if (model.output) {
         return model.output;
     }
+    if (g.shared_output) {
+        return g.shared_output;
+    }
     GGML_ASSERT(g.cparams.ctx_other != nullptr);
     const auto * model_other = llama_get_model(g.cparams.ctx_other);
 
     GGML_ASSERT(model_other->output != nullptr && "DFlash draft requires the target model's output projection");
     return model_other->output;
+}
+
+ggml_backend_t llama_model_dflash::get_logits_gather_backend(const llm_graph_context & g) {
+    const int n_backends = ggml_backend_sched_get_n_backends(g.sched);
+    for (int i = 0; i < n_backends; ++i) {
+        ggml_backend_t backend = ggml_backend_sched_get_backend(g.sched, i);
+        const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backend));
+        if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            return backend;
+        }
+    }
+    return g.backend_cpu;
 }
 
 // DFlash decoder, dual-mode by batch type:
@@ -667,11 +685,20 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     auto * output = get_lm_head(*this, model);
+    const bool split_logits = ggml_backend_meta_tensor_split_axis(output) == GGML_BACKEND_SPLIT_AXIS_1;
     cur = build_lora_mm(output, cur);
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
     if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
-        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
+        if (split_logits) {
+            ggml_backend_t gather_backend = get_logits_gather_backend(*this);
+            cur = ggml_dup(ctx0, cur);
+            ggml_backend_sched_set_tensor_backend(sched, cur, gather_backend);
+            cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
+            ggml_backend_sched_set_tensor_backend(sched, cur, gather_backend);
+        } else {
+            cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
+        }
     }
 
     // DFlash2 feeds these logits to the selector, so they need the target's output

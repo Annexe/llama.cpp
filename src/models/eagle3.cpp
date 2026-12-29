@@ -162,12 +162,16 @@ llama_model_eagle3::graph<false>::graph(const llm_graph_params & params) : llm_g
     // 1. Token embeddings (e.g.from eagle3's own tok_embd for Llama 3.3 70B, or target model for Llama 3.1 8B)
     // 2. g_embeddings from encoder
     auto * tok_embd = model.tok_embd;
-    if (model.tok_embd == nullptr) {
-        GGML_ASSERT(cparams.ctx_other != nullptr);
-        const auto * model_other = llama_get_model(cparams.ctx_other);
+    if (tok_embd == nullptr) {
+        if (shared_tok_embd != nullptr) {
+            tok_embd = shared_tok_embd;
+        } else {
+            GGML_ASSERT(cparams.ctx_other != nullptr);
+            const auto * model_other = llama_get_model(cparams.ctx_other);
 
-        GGML_ASSERT(model_other->tok_embd != nullptr && "EAGLE3 decoder requires token embeddings (own or from target model)");
-        tok_embd = model_other->tok_embd;
+            GGML_ASSERT(model_other->tok_embd != nullptr && "EAGLE3 decoder requires token embeddings (own or from target model)");
+            tok_embd = model_other->tok_embd;
+        }
     }
 
     auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
@@ -285,11 +289,15 @@ llama_model_eagle3::graph<false>::graph(const llm_graph_params & params) : llm_g
     // if the draft has no own output projection, inherit the target model's lm_head
     auto * output = model.output;
     if (output == nullptr) {
-        GGML_ASSERT(cparams.ctx_other != nullptr);
-        const auto * model_other = llama_get_model(cparams.ctx_other);
+        if (shared_output != nullptr) {
+            output = shared_output;
+        } else {
+            GGML_ASSERT(cparams.ctx_other != nullptr);
+            const auto * model_other = llama_get_model(cparams.ctx_other);
 
-        GGML_ASSERT(model_other->output != nullptr && "EAGLE3 decoder requires an output projection (own or from target model)");
-        output = model_other->output;
+            GGML_ASSERT(model_other->output != nullptr && "EAGLE3 decoder requires an output projection (own or from target model)");
+            output = model_other->output;
+        }
     }
     cur = build_lora_mm(output, cur);
 

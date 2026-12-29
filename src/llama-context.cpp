@@ -530,19 +530,88 @@ llama_context::llama_context(
             backends.emplace_back(backend);
         }
 
+        // Unwrap mirrored Meta tensors (zero-copy) and materialize an unsplit output.weight copy
+        // when a non-tensor-split draft shares weights with a tensor-split target.
+        if ((model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_EAGLE3) &&
+                cparams.ctx_other != nullptr && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+            const auto * model_other = llama_get_model(cparams.ctx_other);
+            if (model.tok_embd == nullptr && model_other->tok_embd != nullptr &&
+                    ggml_backend_meta_tensor_split_axis(model_other->tok_embd) != GGML_BACKEND_SPLIT_AXIS_UNKNOWN) {
+                for (const auto & dev : model.devices) {
+                    if (ggml_tensor * t = ggml_backend_meta_tensor_for_dev(model_other->tok_embd, dev.dev)) {
+                        shared_tok_embd = t;
+                        break;
+                    }
+                }
+            }
+            if (model.output == nullptr && model_other->output != nullptr &&
+                    ggml_backend_meta_tensor_split_axis(model_other->output) != GGML_BACKEND_SPLIT_AXIS_UNKNOWN) {
+                ggml_backend_dev_t dev_out = model.dev_output();
+                if (dev_out != nullptr) {
+                    shared_output = ggml_backend_meta_tensor_for_dev(model_other->output, dev_out);
+                }
+                if (shared_output == nullptr && !model.no_alloc() && model_other->output->data != nullptr &&
+                        model_other->w_scales.get(model_other->output) == nullptr &&
+                        model_other->w_scales.get_input(model_other->output) == nullptr) {
+                    auto * buft = dev_out ? ggml_backend_dev_buffer_type(dev_out) : ggml_backend_cpu_buffer_type();
+                    ggml_init_params init_params = {
+                        /*.mem_size   =*/ ggml_tensor_overhead(),
+                        /*.mem_buffer =*/ nullptr,
+                        /*.no_alloc   =*/ true,
+                    };
+                    ctx_shared_output.reset(ggml_init(init_params));
+                    ggml_tensor * t = ggml_dup_tensor(ctx_shared_output.get(), model_other->output);
+                    ggml_set_name(t, model_other->output->name);
+                    buf_shared_output.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_shared_output.get(), buft));
+                    if (buf_shared_output) {
+                        ggml_backend_buffer_set_usage(buf_shared_output.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                        ggml_backend_tensor_copy(model_other->output, t);
+                        shared_output = t;
+                        LLAMA_LOG_INFO("%s: copied shared %s to %s (%.2f MiB)\n", __func__,
+                                model_other->output->name,
+                                ggml_backend_buffer_name(buf_shared_output.get()),
+                                ggml_backend_buffer_get_size(buf_shared_output.get()) / (1024.0 * 1024.0));
+                    } else {
+                        LLAMA_LOG_WARN("%s: failed to allocate shared %s copy on %s, falling back to Meta buffer\n", __func__,
+                                model_other->output->name, ggml_backend_buft_name(buft));
+                        ctx_shared_output.reset();
+                    }
+                }
+            }
+        }
+
         // tensors of ctx_other (e.g. a shared KV cache) can be on devices that this model does not use
         if (cparams.ctx_other) {
-            for (const auto & dev_other : llama_get_model(cparams.ctx_other)->devices) {
-                const bool found = std::any_of(model.devices.begin(), model.devices.end(),
-                        [&](const llama_device & dev) { return dev.dev == dev_other.dev; });
-                if (found) {
-                    continue;
+            bool need_other_devs = true;
+            if (model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_EAGLE3) {
+                const auto * model_other = llama_get_model(cparams.ctx_other);
+                const auto tensor_local = [&](const ggml_tensor * t) {
+                    if (t == nullptr || t->buffer == nullptr || ggml_backend_buffer_is_host(t->buffer)) {
+                        return true;
+                    }
+                    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+                    return std::any_of(model.devices.begin(), model.devices.end(),
+                            [&](const llama_device & dev) { return ggml_backend_dev_supports_buft(dev.dev, buft); });
+                };
+                const ggml_tensor * eff_tok    = model.tok_embd ? model.tok_embd : (shared_tok_embd ? shared_tok_embd : model_other->tok_embd);
+                const ggml_tensor * eff_output = model.output   ? model.output   : (shared_output   ? shared_output   : model_other->output);
+                if (tensor_local(eff_tok) && tensor_local(eff_output)) {
+                    need_other_devs = false;
                 }
-                ggml_backend_t backend = ggml_backend_dev_init(dev_other.dev, nullptr);
-                if (backend == nullptr) {
-                    throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev_other.dev)));
+            }
+            if (need_other_devs) {
+                for (const auto & dev_other : llama_get_model(cparams.ctx_other)->devices) {
+                    const bool found = std::any_of(model.devices.begin(), model.devices.end(),
+                            [&](const llama_device & dev) { return dev.dev == dev_other.dev; });
+                    if (found) {
+                        continue;
+                    }
+                    ggml_backend_t backend = ggml_backend_dev_init(dev_other.dev, nullptr);
+                    if (backend == nullptr) {
+                        throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev_other.dev)));
+                    }
+                    backends.emplace_back(backend);
                 }
-                backends.emplace_back(backend);
             }
         }
 
@@ -1958,13 +2027,29 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
     layer_inp_dev_alloc();
 }
 
+ggml_tensor * llama_context::get_layer_inp_src() const {
+    ggml_tensor * src = cparams.ctx_other ? cparams.ctx_other->get_layer_inp_dev() : nullptr;
+    if (src == nullptr) {
+        return nullptr;
+    }
+    if (model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
+            ggml_backend_meta_tensor_split_axis(src) != GGML_BACKEND_SPLIT_AXIS_UNKNOWN) {
+        for (const auto & dev : model.devices) {
+            if (ggml_tensor * t = ggml_backend_meta_tensor_for_dev(src, dev.dev)) {
+                return t;
+            }
+        }
+    }
+    return src;
+}
+
 bool llama_context::supports_embd_row() const {
     // the DFlash/DSpark decoder graphs read the device buffer
     if (model.arch != LLM_ARCH_DFLASH) {
         return false;
     }
 
-    const ggml_tensor * src = cparams.ctx_other ? cparams.ctx_other->get_layer_inp_dev() : nullptr;
+    const ggml_tensor * src = get_layer_inp_src();
     if (src == nullptr) {
         return false;
     }
@@ -2220,7 +2305,10 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
-    if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+    const ggml_tensor * eff_out = model.output ? model.output : (shared_output ? shared_output :
+            (cparams.ctx_other ? llama_get_model(cparams.ctx_other)->output : nullptr));
+    const bool split_output = ggml_backend_meta_tensor_split_axis(eff_out) == GGML_BACKEND_SPLIT_AXIS_1;
+    if (sampler && (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || split_output)) {
         static bool warned = false;
         if (!warned) {
             LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
@@ -3675,9 +3763,11 @@ llm_graph_params llama_context::graph_params(
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
-        /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
+        /*.layer_inp_src =*/ supports_embd_row() ? get_layer_inp_src() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.shared_tok_embd =*/ shared_tok_embd,
+        /*.shared_output   =*/ shared_output,
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,

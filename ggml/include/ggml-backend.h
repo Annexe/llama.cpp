@@ -463,6 +463,13 @@ extern "C" {
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
 
+    // Return the split axis of a tensor allocated in a meta buffer, or GGML_BACKEND_SPLIT_AXIS_UNKNOWN otherwise.
+    GGML_API enum ggml_backend_meta_split_axis ggml_backend_meta_tensor_split_axis(const struct ggml_tensor * tensor);
+
+    // If `tensor` is statically allocated in a meta buffer and has an unsplit full copy on `dev`
+    // (MIRRORED, or NONE residing on `dev`), return that device's simple tensor; otherwise return NULL.
+    GGML_API struct ggml_tensor * ggml_backend_meta_tensor_for_dev(const struct ggml_tensor * tensor, ggml_backend_dev_t dev);
+
     //
     // Utils
     //

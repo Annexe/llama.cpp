@@ -1815,6 +1815,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
+    shared_tok_embd  (params.shared_tok_embd),
+    shared_output    (params.shared_output),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
     cb_func          (params.cb),

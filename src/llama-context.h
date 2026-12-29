@@ -276,6 +276,9 @@ private:
     // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
     void layer_inp_dev_alloc();
 
+    // ctx_other's layer input device buffer, unwrapped for this context's device when in Meta
+    ggml_tensor * get_layer_inp_src() const;
+
     // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
     bool h_nextn_dev_alloc();
 
@@ -505,6 +508,12 @@ private:
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
+
+    // shared weights from ctx_other unwrapped or copied onto this context's device
+    ggml_tensor *           shared_tok_embd = nullptr;
+    ggml_context_ptr        ctx_shared_output;
+    ggml_backend_buffer_ptr buf_shared_output;
+    ggml_tensor *           shared_output   = nullptr;
 
     // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
     ggml_context_ptr        ctx_layer_inp_dev;

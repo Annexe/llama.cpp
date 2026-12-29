@@ -272,7 +272,19 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     const bool is_rnn = model.dspark_joint_proj != nullptr;
     GGML_ASSERT(!is_rnn || hidden != nullptr);
 
+    const bool split_logits = ggml_backend_meta_tensor_split_axis(llama_model_dflash::get_lm_head(g, model)) == GGML_BACKEND_SPLIT_AXIS_1;
+    ggml_backend_t gather_backend = split_logits ? llama_model_dflash::get_logits_gather_backend(g) : nullptr;
+    auto pin = [&](ggml_tensor * t) {
+        if (gather_backend) {
+            ggml_backend_sched_set_tensor_backend(g.sched, t, gather_backend);
+        }
+        return t;
+    };
+
     ggml_tensor * base = res->t_logits; // [n_vocab, n_tokens]
+    if (gather_backend && ggml_backend_sched_get_tensor_backend(g.sched, base) != gather_backend) {
+        base = pin(ggml_dup(ctx0, base));
+    }
     const int64_t n_vocab = base->ne[0];
     const int64_t n_tok   = base->ne[1];
 
@@ -329,31 +341,31 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     // draw the token of block position i from softmax(top_k(col) * inv_temp), like the backend dist sampler
     // returns [n_embd, n_blocks] packed rows [token, n_cand, ids, probs] and sets the next prev
     const auto draw = [&](ggml_tensor * col, int64_t i, ggml_tensor *& next) {
-        ggml_tensor * ids   = ggml_top_k(ctx0, col, n_cand); // [n_cand, n_blocks], unordered
-        ggml_tensor * vals  = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, col, 1, n_vocab, n_blocks), ids), n_cand, n_blocks);
+        ggml_tensor * ids   = pin(ggml_top_k(ctx0, col, n_cand)); // [n_cand, n_blocks], unordered
+        ggml_tensor * vals  = ggml_reshape_2d(ctx0, pin(ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, col, 1, n_vocab, n_blocks), ids)), n_cand, n_blocks);
 
         // the top-k order can change between runs, sort by logit so a seed draws the same tokens
-        ggml_tensor * order = ggml_argsort(ctx0, vals, GGML_SORT_ORDER_DESC);
-        ids  = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ids,  1, n_cand, n_blocks), order), n_cand, n_blocks);
-        vals = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, vals, 1, n_cand, n_blocks), order), n_cand, n_blocks);
+        ggml_tensor * order = pin(ggml_argsort(ctx0, vals, GGML_SORT_ORDER_DESC));
+        ids  = ggml_reshape_2d(ctx0, pin(ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ids,  1, n_cand, n_blocks), order)), n_cand, n_blocks);
+        vals = ggml_reshape_2d(ctx0, pin(ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, vals, 1, n_cand, n_blocks), order)), n_cand, n_blocks);
 
-        ggml_tensor * probs = ggml_soft_max(ctx0, ggml_mul(ctx0, vals, inv_temp));
+        ggml_tensor * probs = pin(ggml_soft_max(ctx0, pin(ggml_mul(ctx0, vals, inv_temp))));
 
         // index of the first candidate whose cumulative probability passes the uniform
-        ggml_tensor * n_over = ggml_sum_rows(ctx0, ggml_step(ctx0, ggml_sub(ctx0, ggml_cumsum(ctx0, probs), state_rows(1, 0, i))));
-        ggml_tensor * idx    = ggml_cast(ctx0, ggml_scale_bias(ctx0, ggml_clamp(ctx0, n_over, 1.0f, (float) n_cand), -1.0f, (float) n_cand), GGML_TYPE_I32);
+        ggml_tensor * n_over = pin(ggml_sum_rows(ctx0, pin(ggml_step(ctx0, pin(ggml_sub(ctx0, pin(ggml_cumsum(ctx0, probs)), state_rows(1, 0, i)))))));
+        ggml_tensor * idx    = pin(ggml_cast(ctx0, pin(ggml_scale_bias(ctx0, pin(ggml_clamp(ctx0, n_over, 1.0f, (float) n_cand)), -1.0f, (float) n_cand)), GGML_TYPE_I32));
 
-        ggml_tensor * ids_f  = ggml_cast(ctx0, ids, GGML_TYPE_F32);
-        ggml_tensor * drawn  = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ids_f, 1, n_cand, n_blocks), idx), 1, n_blocks);
-        ggml_tensor * argmax = ggml_reshape_2d(ctx0, ggml_cast(ctx0, ggml_argmax(ctx0, col), GGML_TYPE_F32), 1, n_blocks);
+        ggml_tensor * ids_f  = pin(ggml_cast(ctx0, ids, GGML_TYPE_F32));
+        ggml_tensor * drawn  = ggml_reshape_2d(ctx0, pin(ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ids_f, 1, n_cand, n_blocks), idx)), 1, n_blocks);
+        ggml_tensor * argmax = ggml_reshape_2d(ctx0, pin(ggml_cast(ctx0, pin(ggml_argmax(ctx0, col)), GGML_TYPE_F32)), 1, n_blocks);
 
         // greedy keeps the exact argmax
-        ggml_tensor * tok = ggml_add(ctx0, drawn, ggml_mul(ctx0, is_greedy, ggml_sub(ctx0, argmax, drawn)));
-        next = ggml_cast(ctx0, ggml_reshape_1d(ctx0, tok, n_blocks), GGML_TYPE_I32);
+        ggml_tensor * tok = pin(ggml_add(ctx0, drawn, pin(ggml_mul(ctx0, is_greedy, pin(ggml_sub(ctx0, argmax, drawn))))));
+        next = pin(ggml_cast(ctx0, ggml_reshape_1d(ctx0, tok, n_blocks), GGML_TYPE_I32));
 
-        ggml_tensor * k_col = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_blocks), (float) n_cand);
-        ggml_tensor * row   = ggml_concat(ctx0, ggml_concat(ctx0, ggml_concat(ctx0, tok, k_col, 0), ids_f, 0), probs, 0);
-        return ggml_pad(ctx0, row, n_embd - row->ne[0], 0, 0, 0);
+        ggml_tensor * k_col = pin(ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_blocks), (float) n_cand));
+        ggml_tensor * row   = pin(ggml_concat(ctx0, pin(ggml_concat(ctx0, pin(ggml_concat(ctx0, tok, k_col, 0)), ids_f, 0)), probs, 0));
+        return pin(ggml_pad(ctx0, row, n_embd - row->ne[0], 0, 0, 0));
     };
 
     const float softcap = softcap_after_bias ? g.hparams.f_final_logit_softcapping : 0.0f;
@@ -367,12 +379,12 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     if (!sample_from_anchor) {
         // bonus anchor slot: pass the logits through unbiased, pad the (unread) confidence column
-        cat = out_logits ? ggml_cont(ctx0, ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, 0)) : nullptr;
+        cat = out_logits ? pin(ggml_cont(ctx0, ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, 0))) : nullptr;
         if (has_conf) {
-            cat_conf = ggml_sigmoid(ctx0, ggml_view_2d(ctx0, base, 1, n_blocks, base_stride, 0));
+            cat_conf = pin(ggml_sigmoid(ctx0, ggml_view_2d(ctx0, base, 1, n_blocks, base_stride, 0)));
         }
         if (rnn_state) {
-            cat_draw = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_blocks), 0.0f);
+            cat_draw = pin(ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_blocks), 0.0f));
         }
     }
 
@@ -425,13 +437,13 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
         // position i of every block: strided view [n_vocab, n_blocks]
         ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, i*base->nb[1]);
-        ggml_tensor * col    = ggml_add(ctx0, base_i, bias);
+        ggml_tensor * col    = pin(ggml_add(ctx0, base_i, bias));
         if (softcap > 0.0f) {
-            col = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, col, 1.0f/softcap)), softcap);
+            col = pin(ggml_scale(ctx0, pin(ggml_tanh(ctx0, pin(ggml_scale(ctx0, col, 1.0f/softcap)))), softcap));
         }
 
         if (out_logits) {
-            cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
+            cat = cat ? pin(ggml_concat(ctx0, cat, col, 1)) : col;
         }
 
         if (has_conf) {
@@ -453,21 +465,21 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         if (rnn_state) {
             ggml_tensor * packed = nullptr;
             if (greedy) {
-                prev   = ggml_argmax(ctx0, col);
-                packed = ggml_pad(ctx0, ggml_reshape_2d(ctx0, ggml_cast(ctx0, prev, GGML_TYPE_F32), 1, n_blocks), n_embd - 1, 0, 0, 0);
+                prev   = pin(ggml_argmax(ctx0, col));
+                packed = pin(ggml_pad(ctx0, ggml_reshape_2d(ctx0, pin(ggml_cast(ctx0, prev, GGML_TYPE_F32)), 1, n_blocks), n_embd - 1, 0, 0, 0));
             } else {
                 packed = draw(col, i, prev);
             }
-            cat_draw = cat_draw ? ggml_concat(ctx0, cat_draw, packed, 1) : packed;
+            cat_draw = cat_draw ? pin(ggml_concat(ctx0, cat_draw, packed, 1)) : packed;
         } else if (i + 1 < block_drafts) {
-            prev = ggml_argmax(ctx0, col);
+            prev = pin(ggml_argmax(ctx0, col));
         }
     }
 
     if (cat_draw) {
         // position-major like cat; restore ubatch block-major order
         ggml_tensor * draws = ggml_reshape_3d(ctx0, cat_draw, n_embd, n_blocks, block_drafts);
-        draws = ggml_cont(ctx0, ggml_permute(ctx0, draws, 0, 2, 1, 3));
+        draws = pin(ggml_cont(ctx0, ggml_permute(ctx0, draws, 0, 2, 1, 3)));
         res->t_h_nextn = ggml_reshape_2d(ctx0, draws, n_embd, n_tok);
         ggml_build_forward_expand(g.gf, res->t_h_nextn);
     }
@@ -479,7 +491,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     // cat is position-major; restore ubatch block-major order
     ggml_tensor * out = ggml_reshape_3d(ctx0, cat, n_vocab, n_blocks, block_drafts);
-    out = ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3)); // [n_vocab, block_drafts, n_blocks]
+    out = pin(ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3))); // [n_vocab, block_drafts, n_blocks]
     out = ggml_reshape_2d(ctx0, out, n_vocab, n_tok);
 
     if (has_conf) {
