@@ -402,6 +402,9 @@ struct llm_attn_mask {
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
+
+    // build-time q_pos0 when raw is an implicit causal I32[4] descriptor (-1 if unused)
+    int32_t causal_q_pos0 = -1;
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {

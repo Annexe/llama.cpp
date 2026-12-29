@@ -197,7 +197,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         V->ne[0] == 512 && gqa_ratio == 20 &&
         K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
 
-    if (g_ggml_sycl_enable_mkl_fa == 1 && !bias_indexed && mask && !sinks && gqa_ratio >= 2 &&
+    if (g_ggml_sycl_enable_mkl_fa == 1 && !bias_indexed && mask && mask->type == GGML_TYPE_F16 && !sinks && gqa_ratio >= 2 &&
         kv_rows_gather_ok &&
         (standard_shape || glm_mla_shape) &&
         Q->ne[1] >= 32 && n_kv >= 1024 &&
@@ -222,7 +222,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         }
     }
     for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type)) {
+        if (t == nullptr || ggml_is_quantized(t->type) || ggml_sycl_fattn_is_implicit_causal_mask(t)) {
             continue;
         }
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {

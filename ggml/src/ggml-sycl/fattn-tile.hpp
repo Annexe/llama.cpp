@@ -532,9 +532,16 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
             if (!oob_check || i_KQ < k_VKQ_sup) {
                 if (bias_indexed || ncols2 > 1 || mask) {
                     const int k = k_VKQ_0 + i_KQ;
-                    const float m = mask ? sycl::vec<sycl::half, 1>(mask[int64_t(j) * stride_mask + k])
-                                               .convert<float, sycl::rounding_mode::automatic>()[0]
-                                         : 0.0f;
+                    float m = 0.0f;
+                    if (mask) {
+                        if (stride_mask < 0) {
+                            const int32_t q_pos0 = ((const int32_t *) mask)[0];
+                            m = (k > q_pos0 + j) ? -INFINITY : 0.0f;
+                        } else {
+                            m = sycl::vec<sycl::half, 1>(mask[int64_t(j) * stride_mask + k])
+                                    .convert<float, sycl::rounding_mode::automatic>()[0];
+                        }
+                    }
                     KQ_acc[(i_KQ_0 / (np * warp_size)) * cpw + jc0] +=
                         slope * (bias_indexed ? bias.add(m, j, k) : m);
                 }
@@ -785,11 +792,15 @@ static void flash_attn_tile(const char *  Q,
     const sycl::half2 * V_h2 =
         (const sycl::half2 *) (V + nb23 * sequence + nb22 * (head0 / gqa_ratio));  // K and V have same shape
 
-    const sycl::half * maskh = mask ? (const sycl::half *) (mask + nb33 * (sequence % ne33)) : nullptr;
+    const bool mask_causal = (ne32 == -1);
+    const sycl::half * maskh = mask_causal
+        ? (const sycl::half *) mask
+        : (mask ? (const sycl::half *) (mask + nb33 * (sequence % ne33)) : nullptr);
+    const int32_t causal_q_pos0 = mask_causal ? ((const int32_t *) mask)[0] : -1;
 
     const int stride_K2   = nb11 / sizeof(sycl::half2);
     const int stride_V2   = nb21 / sizeof(sycl::half2);
-    const int stride_mask = nb31 / sizeof(sycl::half);
+    const int stride_mask = mask_causal ? -1 : (int) (nb31 / sizeof(sycl::half));
 
     const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, head0, n_head_log2, m0, m1) : 1.0f;
 
@@ -915,7 +926,12 @@ static void flash_attn_tile(const char *  Q,
 
     // Main loop over KV cache:
     const int32_t * rows = use_kv_rows ? KV_rows + int64_t(sequence) * ne11 : nullptr;
-    const int k_VKQ_max = KV_max ? KV_max[sequence * item_ct1.get_group_range(2) + item_ct1.get_group(2)] : ne11;
+    int k_VKQ_max = KV_max ? KV_max[sequence * item_ct1.get_group_range(2) + item_ct1.get_group(2)] : ne11;
+    if (mask_causal) {
+        const int ne01_i = (int) ne01.z();
+        const int col_last = (col_Q_0 + ncols1 <= ne01_i) ? (col_Q_0 + ncols1) : ne01_i;
+        k_VKQ_max = sycl::min(k_VKQ_max, sycl::max(0, causal_q_pos0 + col_last));
+    }
     if (ncols2 == 1) {
         // Branch with out-of-bounds checks.
         int k_VKQ_0 = item_ct1.get_group(1) * nbatch_fa;

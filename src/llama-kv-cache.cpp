@@ -2054,7 +2054,87 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+bool llama_kv_cache::can_use_implicit_causal(
+        const llama_ubatch & ubatch,
+        const llama_cparams & cparams,
+        const llama_hparams & hparams,
+        bool is_reserve,
+        uint32_t n_kv,
+        int32_t * out_q_pos0) const {
+    static const bool enabled = []() {
+        const char * v = std::getenv("LLAMA_IMPLICIT_CAUSAL_MASK");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (!enabled) {
+        return false;
+    }
+    if (!cparams.flash_attn || !cparams.causal_attn || hparams.use_alibi || hparams.f_max_alibi_bias != 0.0f) {
+        return false;
+    }
+    if (swa_type != LLAMA_SWA_TYPE_NONE || n_stream != 1 || ubatch.is_pos_2d()) {
+        return false;
+    }
+    // KV-shared architectures (e.g. Gemma-4 E4B) prune rows of self_attn_mask.raw assuming dense F16 layout.
+    if (hparams.n_layer_kv_from_start > 0 && hparams.n_layer_kv_from_start < (int32_t) hparams.n_layer()) {
+        return false;
+    }
+    // Do not hide attn_inp_kv_rows behind implicit causal during resolve_fused_ops() auto_fkvr probing;
+    // final sched_reserve() runs after cparams.auto_fkvr becomes false and still reclaims mask VRAM.
+    if (is_reserve && cparams.auto_fkvr) {
+        return false;
+    }
+    if (is_reserve) {
+        if (out_q_pos0) {
+            *out_q_pos0 = 0;
+        }
+        return true;
+    }
+    if (ubatch.n_tokens == 0 || ubatch.n_seqs_unq != 1 || ubatch.pos == nullptr || ubatch.seq_id == nullptr) {
+        return false;
+    }
+    const llama_seq_id seq_id = ubatch.seq_id[0][0];
+    const llama_pos    q_pos0 = ubatch.pos[0];
+    if (q_pos0 < 0 || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return false;
+    }
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != seq_id || ubatch.pos[i] != q_pos0 + (llama_pos) i) {
+            return false;
+        }
+    }
+    const int64_t n_valid = (int64_t) q_pos0 + (int64_t) ubatch.n_tokens;
+    if (n_valid <= 0 || n_valid > (int64_t) n_kv || n_valid > INT32_MAX) {
+        return false;
+    }
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+    if (cells.get_used() != (uint32_t) n_valid || cells.used_max_p1() != (uint32_t) n_valid) {
+        return false;
+    }
+    for (int64_t j = 0; j < n_valid; ++j) {
+        if (cells.is_empty((uint32_t) j) || !cells.seq_has((uint32_t) j, seq_id) || cells.pos_get((uint32_t) j) != (llama_pos) j) {
+            return false;
+        }
+    }
+    if (out_q_pos0) {
+        *out_q_pos0 = (int32_t) q_pos0;
+    }
+    return true;
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+    if (attn_mask.raw && attn_mask.raw->buffer && attn_mask.raw->type == GGML_TYPE_I32) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.raw->buffer));
+        GGML_ASSERT(attn_mask.raw->ne[0] == 4);
+        int32_t * data = (int32_t *) attn_mask.raw->data;
+        const int32_t q_pos0 = (ubatch && ubatch->pos) ? (int32_t) ubatch->pos[0] : 0;
+        const int32_t n_tok  = ubatch ? (int32_t) ubatch->n_tokens : 0;
+        data[0] = q_pos0;
+        data[1] = q_pos0 + n_tok;
+        data[2] = 0;
+        data[3] = 0;
+        return;
+    }
+
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
@@ -3276,7 +3356,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : status(status) {}
 
 llama_kv_cache_context::llama_kv_cache_context(
-        llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
+        llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), is_reserve(true) {
     n_kv = kv->get_size();
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
@@ -3420,6 +3500,14 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
 
 void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+}
+
+bool llama_kv_cache_context::can_use_implicit_causal(
+        const llama_ubatch & ubatch,
+        const llama_cparams & cparams,
+        const llama_hparams & hparams,
+        int32_t * out_q_pos0) const {
+    return kv->can_use_implicit_causal(ubatch, cparams, hparams, is_reserve, (uint32_t) n_kv, out_q_pos0);
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

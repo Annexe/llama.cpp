@@ -541,7 +541,9 @@ struct sdpa_partition {
     std::vector<dnnl::graph::logical_tensor> ins;
     dnnl::graph::logical_tensor              out;
     size_t id_q = 0, id_k = 0, id_v = 0, id_scale = 0, id_mask = 0;
+    size_t id_seq_kv = 0, id_seq_q = 0, id_neg_inf = 0;
     bool   has_mask = false;
+    bool   causal_br = false;
     bool   ok = false;
 };
 #endif
