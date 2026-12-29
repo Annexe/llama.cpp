@@ -98,24 +98,38 @@ static void build_lilicorr_scores(llm_graph_context & g, const llama_model & mod
     const int64_t factor_dim = model.lilicorr_out_head->ne[1];
     GGML_ASSERT(tokens_per_block == block_size);
 
-    ggml_tensor * candidates = ggml_top_k(ctx0, res->t_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
+    const bool split_logits = ggml_backend_meta_tensor_split_axis(llama_model_dflash::get_lm_head(g, model)) == GGML_BACKEND_SPLIT_AXIS_1;
+    ggml_backend_t gather_backend = split_logits ? llama_model_dflash::get_logits_gather_backend(g) : nullptr;
+    auto pin = [&](ggml_tensor * t) {
+        if (gather_backend) {
+            ggml_backend_sched_set_tensor_backend(g.sched, t, gather_backend);
+        }
+        return t;
+    };
+
+    ggml_tensor * logits_full = res->t_logits;
+    if (gather_backend && ggml_backend_sched_get_tensor_backend(g.sched, logits_full) != gather_backend) {
+        logits_full = pin(ggml_dup(ctx0, logits_full));
+    }
+
+    ggml_tensor * candidates = pin(ggml_top_k(ctx0, logits_full, top_k));
+    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits_full, 1, logits_full->ne[0], n_tokens);
     ggml_tensor * candidate_logits = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+            pin(ggml_get_rows(ctx0, logits_rows, candidates)), top_k, n_tokens);
     // Rank features and embeddings require candidates in descending logit order.
-    ggml_tensor * order = ggml_argsort(ctx0, candidate_logits, GGML_SORT_ORDER_DESC);
+    ggml_tensor * order = pin(ggml_argsort(ctx0, candidate_logits, GGML_SORT_ORDER_DESC));
     ggml_tensor * candidate_rows = ggml_reshape_3d(ctx0, candidates, 1, top_k, n_tokens);
-    candidates = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, candidate_rows, order), top_k, n_tokens);
-    ggml_tensor * prob_rows   = ggml_reshape_3d(ctx0, ggml_soft_max(ctx0, res->t_logits), 1, res->t_logits->ne[0], n_tokens);
+    candidates = ggml_reshape_2d(ctx0, pin(ggml_get_rows(ctx0, candidate_rows, order)), top_k, n_tokens);
+    ggml_tensor * prob_rows   = ggml_reshape_3d(ctx0, pin(ggml_soft_max(ctx0, logits_full)), 1, logits_full->ne[0], n_tokens);
     ggml_tensor * probs       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, prob_rows, candidates), top_k, n_tokens);
+            pin(ggml_get_rows(ctx0, prob_rows, candidates)), top_k, n_tokens);
 
     ggml_tensor * cand_run  = ggml_reshape_3d(ctx0, candidates, top_k, n_tokens / n_blocks, n_blocks);
     ggml_tensor * probs_run = ggml_reshape_3d(ctx0, probs,      top_k, n_tokens / n_blocks, n_blocks);
-    cand_run = ggml_cont(ctx0, ggml_view_3d(ctx0, cand_run, top_k, slots, n_blocks,
-            cand_run->nb[1], cand_run->nb[2], cand_run->nb[1]));
-    probs_run = ggml_cont(ctx0, ggml_view_3d(ctx0, probs_run, top_k, slots, n_blocks,
-            probs_run->nb[1], probs_run->nb[2], probs_run->nb[1]));
+    cand_run = pin(ggml_cont(ctx0, ggml_view_3d(ctx0, cand_run, top_k, slots, n_blocks,
+            cand_run->nb[1], cand_run->nb[2], cand_run->nb[1])));
+    probs_run = pin(ggml_cont(ctx0, ggml_view_3d(ctx0, probs_run, top_k, slots, n_blocks,
+            probs_run->nb[1], probs_run->nb[2], probs_run->nb[1])));
 
     ggml_tensor * lp = ggml_log(ctx0, probs_run);
     ggml_tensor * lp_blk = ggml_reshape_3d(ctx0, lp, top_k, slots, n_blocks);
