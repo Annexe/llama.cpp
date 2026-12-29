@@ -1047,6 +1047,8 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     } else if constexpr (PIPE) {
         // the large register file holds PIPE's tile in flight
         launch(std::true_type{});
+    } else if constexpr (NR16 >= 4) {
+        launch(std::true_type{});
     } else if constexpr (NR16 == 2) {
         // the large register file pays off for 32-row launches from about 4K keys
         if (ne11 >= 4096) {
@@ -1120,6 +1122,8 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
     if (Q8 && D == 128 && aligned4) {
         if (rows16) {
             fattn_dpas_case<128, 1, 16, 1, 2, Q8, false, true>(ctx, dst);
+        } else if (ne01 * G > 32 && K->ne[1] >= 4096) {
+            fattn_dpas_case<128, 4, 4, 2, 2, Q8>(ctx, dst);
         } else {
             fattn_dpas_case<128, 2, 8, 2, 2, Q8>(ctx, dst);
         }
