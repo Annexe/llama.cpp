@@ -146,6 +146,56 @@ template <typename src_t>
 static void cont_to_f16_sycl(const char * src, sycl::half * dst,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
         size_t nb1, size_t nb2, size_t nb3, dpct::queue_ptr stream) {
+    if constexpr (std::is_same_v<src_t, float>) {
+        if (ne0 > 0 && ne1 > 0 && ne2 > 0 && ne3 > 0 &&
+            (nb1 % 16) == 0 && (nb2 % 16) == 0 && (nb3 % 16) == 0 &&
+            ((uintptr_t) src & 15) == 0) {
+            const int64_t rows = ne1 * ne2 * ne3;
+            const size_t  g0   = (size_t) ((rows + 15) / 16) * 16;
+            if ((ne0 % 8) == 0 && ((uintptr_t) dst & 15) == 0) {
+                const int64_t ne0_8 = ne0 / 8;
+                const size_t  g1    = (size_t) ((ne0_8 + 15) / 16) * 16;
+                const sycl::nd_range<2> range(sycl::range<2>(g0, g1), sycl::range<2>(16, 16));
+                const bool one_b = (ne3 == 1);
+                sycl::uint4 * dst8 = reinterpret_cast<sycl::uint4 *>(dst);
+                stream->parallel_for(range, [=](sycl::nd_item<2> it) {
+                    const int64_t row = (int64_t) it.get_global_id(0);
+                    const int64_t c8  = (int64_t) it.get_global_id(1);
+                    if (row >= rows || c8 >= ne0_8) return;
+                    const int64_t i1 = row % ne1;
+                    const int64_t tmp = row / ne1;
+                    const int64_t i2 = one_b ? tmp : (tmp % ne2);
+                    const int64_t i3 = one_b ? 0   : (tmp / ne2);
+                    const sycl::float4 * sp = reinterpret_cast<const sycl::float4 *>(src + i1 * nb1 + i2 * nb2 + i3 * nb3) + 2 * c8;
+                    const sycl::half4 h0 = sp[0].convert<sycl::half, sycl::rounding_mode::rte>();
+                    const sycl::half4 h1 = sp[1].convert<sycl::half, sycl::rounding_mode::rte>();
+                    const sycl::uint2 lo = sycl::bit_cast<sycl::uint2>(h0);
+                    const sycl::uint2 hi = sycl::bit_cast<sycl::uint2>(h1);
+                    dst8[row * ne0_8 + c8] = sycl::uint4(lo.x(), lo.y(), hi.x(), hi.y());
+                });
+                return;
+            }
+            if ((ne0 % 4) == 0 && ((uintptr_t) dst & 7) == 0) {
+                const int64_t ne0_4 = ne0 / 4;
+                const size_t  g1    = (size_t) ((ne0_4 + 15) / 16) * 16;
+                const sycl::nd_range<2> range(sycl::range<2>(g0, g1), sycl::range<2>(16, 16));
+                const bool one_b = (ne3 == 1);
+                sycl::half4 * dst4 = reinterpret_cast<sycl::half4 *>(dst);
+                stream->parallel_for(range, [=](sycl::nd_item<2> it) {
+                    const int64_t row = (int64_t) it.get_global_id(0);
+                    const int64_t c4  = (int64_t) it.get_global_id(1);
+                    if (row >= rows || c4 >= ne0_4) return;
+                    const int64_t i1 = row % ne1;
+                    const int64_t tmp = row / ne1;
+                    const int64_t i2 = one_b ? tmp : (tmp % ne2);
+                    const int64_t i3 = one_b ? 0   : (tmp / ne2);
+                    const sycl::float4 * sp = reinterpret_cast<const sycl::float4 *>(src + i1 * nb1 + i2 * nb2 + i3 * nb3) + c4;
+                    dst4[row * ne0_4 + c4] = sp[0].convert<sycl::half, sycl::rounding_mode::rte>();
+                });
+                return;
+            }
+        }
+    }
     const int64_t n = ne0 * ne1 * ne2 * ne3;
     stream->parallel_for(sycl::range<1>(n), [=](sycl::id<1> ix) {
         const int64_t gid = ix[0];
@@ -161,6 +211,34 @@ static void cont_to_f16_sycl(const char * src, sycl::half * dst,
 // oneDNN SDPA out (f16 contiguous [mb,H,q,d]) -> ggml dst (f32 [head_dim,H,n_tok,mb], contiguous).
 static void permute_sdpa_out_sycl(const sycl::half * out, float * dst,
         int64_t mb, int64_t H, int64_t q, int64_t d, dpct::queue_ptr stream) {
+    if (mb > 0 && H > 0 && q > 0 && d > 0 &&
+        (d % 8) == 0 && ((uintptr_t) out & 15) == 0 && ((uintptr_t) dst & 15) == 0) {
+        const int64_t rows = mb * H * q;
+        const int64_t d8   = d / 8;
+        const int64_t d4   = d / 4;
+        const size_t  g0   = (size_t) ((rows + 15) / 16) * 16;
+        const size_t  g1   = (size_t) ((d8 + 15) / 16) * 16;
+        const bool one_b   = (mb == 1);
+        const sycl::uint4 * out8 = reinterpret_cast<const sycl::uint4 *>(out);
+        sycl::float4 *      dst4 = reinterpret_cast<sycl::float4 *>(dst);
+        stream->parallel_for(sycl::nd_range<2>(sycl::range<2>(g0, g1), sycl::range<2>(16, 16)),
+            [=](sycl::nd_item<2> it) {
+                const int64_t row = (int64_t) it.get_global_id(0);
+                const int64_t c8  = (int64_t) it.get_global_id(1);
+                if (row >= rows || c8 >= d8) return;
+                const int64_t t   = row % q;
+                const int64_t tmp = row / q;
+                const int64_t h   = one_b ? tmp : (tmp % H);
+                const int64_t b   = one_b ? 0   : (tmp / H);
+                const sycl::uint4 raw = out8[row * d8 + c8];
+                const sycl::half4 h0 = sycl::bit_cast<sycl::half4>(sycl::uint2(raw.x(), raw.y()));
+                const sycl::half4 h1 = sycl::bit_cast<sycl::half4>(sycl::uint2(raw.z(), raw.w()));
+                const int64_t off = ((b * q + t) * H + h) * d4 + 2 * c8;
+                dst4[off + 0] = h0.convert<float>();
+                dst4[off + 1] = h1.convert<float>();
+            });
+        return;
+    }
     const int64_t n = mb * H * q * d;
     stream->parallel_for(sycl::range<1>(n), [=](sycl::id<1> ix) {
         const int64_t gid = ix[0];

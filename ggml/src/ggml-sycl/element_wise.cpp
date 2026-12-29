@@ -357,17 +357,39 @@ static void unary_mul_strided_kernel(const T * x, const T * g, T * dst, const in
 
 template<typename T, typename F>
 static void unary_mul_sycl(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, queue_ptr main_stream, F op) {
-    const size_t            num_blocks = ceil_div((size_t) k, (size_t) SYCL_GLU_BLOCK_SIZE);
-    const sycl::nd_range<1> range(num_blocks * sycl::range<1>(SYCL_GLU_BLOCK_SIZE), sycl::range<1>(SYCL_GLU_BLOCK_SIZE));
-
     // o0 == o1 == n makes (i/n)*o0 + (i%n) == i, so the strided kernel degenerates to the flat one
     if (o0 == n && o1 == n) {
+        if constexpr (std::is_same_v<T, float>) {
+            if ((k % 4) == 0 && ((uintptr_t) x & 15) == 0 && ((uintptr_t) g & 15) == 0 && ((uintptr_t) dst & 15) == 0) {
+                const int64_t k4 = k / 4;
+                const size_t  num_blocks4 = ceil_div((size_t) k4, (size_t) SYCL_GLU_BLOCK_SIZE);
+                const sycl::nd_range<1> range4(num_blocks4 * sycl::range<1>(SYCL_GLU_BLOCK_SIZE),
+                                               sycl::range<1>(SYCL_GLU_BLOCK_SIZE));
+                const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
+                const sycl::float4 * g4 = reinterpret_cast<const sycl::float4 *>(g);
+                sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst);
+                main_stream->parallel_for(range4, [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    const int64_t i = (int64_t) item_ct1.get_global_id(0);
+                    if (i < k4) {
+                        const sycl::float4 xv = x4[i];
+                        const sycl::float4 gv = g4[i];
+                        d4[i] = sycl::float4(op(xv.x()) * gv.x(), op(xv.y()) * gv.y(),
+                                             op(xv.z()) * gv.z(), op(xv.w()) * gv.w());
+                    }
+                });
+                return;
+            }
+        }
+        const size_t            num_blocks = ceil_div((size_t) k, (size_t) SYCL_GLU_BLOCK_SIZE);
+        const sycl::nd_range<1> range(num_blocks * sycl::range<1>(SYCL_GLU_BLOCK_SIZE), sycl::range<1>(SYCL_GLU_BLOCK_SIZE));
         main_stream->parallel_for(range, [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
             unary_mul_flat_kernel(x, g, dst, k, item_ct1, op);
         });
         return;
     }
 
+    const size_t            num_blocks = ceil_div((size_t) k, (size_t) SYCL_GLU_BLOCK_SIZE);
+    const sycl::nd_range<1> range(num_blocks * sycl::range<1>(SYCL_GLU_BLOCK_SIZE), sycl::range<1>(SYCL_GLU_BLOCK_SIZE));
     // 32-bit fastdiv, exact only below 2^31; ggml_sycl_can_fuse() already declined past that
     GGML_ASSERT(k < ((int64_t) 1 << 31));
     const sycl::uint3 n_fd = init_fastdiv_values((uint32_t) n);
