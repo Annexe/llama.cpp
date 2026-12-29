@@ -19,6 +19,9 @@
 
 #include "dnnl.hpp"
 #include "dnnl_sycl.hpp"
+#include <algorithm>
+#include <mutex>
+#include <string>
 
 extern int g_ggml_sycl_dnn_deterministic;
 
@@ -96,6 +99,118 @@ public:
         const void * a, dt at, const void * b, dt bt, void * c, dt ct, const queue_ptr & q) {
 
         gemm(ctx, m, n, k, a, at, 1, k, k * m, b, bt, 1, k, n * k, c, ct, q, 1, 1);
+    }
+
+    static bool supports_s8_gs256(ggml_backend_sycl_context & ctx, const queue_ptr & q) {
+#if defined(DNNL_VERSION_MAJOR) && (DNNL_VERSION_MAJOR > 3 || (DNNL_VERSION_MAJOR == 3 && DNNL_VERSION_MINOR >= 6))
+        const int dev = ctx.device;
+        if (dev < 0 || dev >= GGML_SYCL_MAX_DEVICES) {
+            return false;
+        }
+        const int det = g_ggml_sycl_dnn_deterministic != 0 ? 1 : 0;
+        static std::mutex s_mtx;
+        static int s_cap[GGML_SYCL_MAX_DEVICES][2];
+        static bool s_init = false;
+        std::lock_guard<std::mutex> lock(s_mtx);
+        if (!s_init) {
+            for (int i = 0; i < GGML_SYCL_MAX_DEVICES; ++i) {
+                s_cap[i][0] = -1;
+                s_cap[i][1] = -1;
+            }
+            s_init = true;
+        }
+        if (s_cap[dev][det] >= 0) {
+            return s_cap[dev][det] == 1;
+        }
+        bool ok = false;
+        try {
+            const sycl::device sycl_dev = q->get_device();
+            const auto sg_sizes = sycl_dev.get_info<sycl::info::device::sub_group_sizes>();
+            const bool has_sg16 = std::find(sg_sizes.begin(), sg_sizes.end(), size_t{ 16 }) != sg_sizes.end();
+            if (has_sg16 && sycl_dev.has(sycl::aspect::fp16)) {
+                auto eng = ctx.engine_dnnl(q);
+                auto src_md = dnnl::memory::desc({ 32, 256 }, dt::s8, tag::ab);
+                auto wei_md = dnnl::memory::desc({ 256, 32 }, dt::s8, { 1, 256 });
+                auto dst_md = dnnl::memory::desc({ 32, 32 }, dt::f32, tag::ab);
+                dnnl::primitive_attr attr;
+                attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+                if (det) {
+                    attr.set_deterministic(true);
+                }
+                attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1), { 256, 1 }, dt::f32);
+                attr.set_scales(DNNL_ARG_SRC,     (1 << 0) | (1 << 1), { 1, 256 }, dt::f32);
+                const auto pd = dnnl::matmul::primitive_desc(eng, src_md, wei_md, dst_md, attr);
+                const std::string impl = pd.impl_info_str();
+                ok = impl.find("ref") == std::string::npos;
+                if (!ok) {
+                    GGML_LOG_WARN("%s: oneDNN has no optimized s8 gs=256 matmul for device %d (picks %s), disabling W8A8\n",
+                                  __func__, dev, impl.c_str());
+                }
+            }
+        } catch (...) {
+            ok = false;
+        }
+        s_cap[dev][det] = ok ? 1 : 0;
+        return ok;
+#else
+        GGML_UNUSED(ctx);
+        GGML_UNUSED(q);
+        return false;
+#endif
+    }
+
+    static void row_gemm_s8_gs256(ggml_backend_sycl_context & ctx, dnnl_dim_t m, dnnl_dim_t n, dnnl_dim_t k,
+        const int8_t * a_s8, const float * a_sc_ab,
+        const int8_t * b_s8, const float * b_sc_ab,
+        float * c, const queue_ptr & q) {
+#if defined(DNNL_VERSION_MAJOR) && (DNNL_VERSION_MAJOR > 3 || (DNNL_VERSION_MAJOR == 3 && DNNL_VERSION_MINOR >= 6))
+        GGML_ASSERT(k % QK_K == 0);
+        auto stream = ctx.stream_dnnl(q);
+        auto eng = ctx.engine_dnnl(q);
+
+        // oneDNN requires group scales in ab layout ({K/256, M}, stride {M, 1})
+        auto src_md    = dnnl::memory::desc({ n, k }, dt::s8, tag::ab);
+        auto wei_md    = dnnl::memory::desc({ k, m }, dt::s8, { 1, k });
+        auto dst_md    = dnnl::memory::desc({ n, m }, dt::f32, tag::ab);
+        auto src_sc_md = dnnl::memory::desc({ n, k / QK_K }, dt::f32, tag::ab);
+        auto wei_sc_md = dnnl::memory::desc({ k / QK_K, m }, dt::f32, tag::ab);
+
+        dnnl::primitive_attr attr;
+        attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+        if (g_ggml_sycl_dnn_deterministic) {
+            attr.set_deterministic(true);
+        }
+        attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1), { QK_K, 1 }, dt::f32);
+        attr.set_scales(DNNL_ARG_SRC,     (1 << 0) | (1 << 1), { 1, QK_K }, dt::f32);
+
+        auto matmul_pd   = dnnl::matmul::primitive_desc(eng, src_md, wei_md, dst_md, attr);
+        auto matmul_prim = dnnl::matmul(matmul_pd);
+
+        const auto scratchpad_md = matmul_pd.scratchpad_desc();
+        ggml_sycl_pool_alloc<uint8_t> scratchpad(ctx.pool());
+        void * scratchpad_ptr = scratchpad_md.get_size() > 0 ? scratchpad.alloc(scratchpad_md.get_size()) : nullptr;
+
+        dnnl::memory src_mem(src_md, eng, const_cast<int8_t *>(b_s8));
+        dnnl::memory wei_mem(wei_md, eng, const_cast<int8_t *>(a_s8));
+        dnnl::memory dst_mem(matmul_pd.dst_desc(), eng, c);
+        dnnl::memory src_sc_mem(src_sc_md, eng, const_cast<float *>(b_sc_ab));
+        dnnl::memory wei_sc_mem(wei_sc_md, eng, const_cast<float *>(a_sc_ab));
+        dnnl::memory scratchpad_mem(scratchpad_md, eng, scratchpad_ptr);
+
+        matmul_prim.execute(stream, {
+            { DNNL_ARG_SRC,                      src_mem },
+            { DNNL_ARG_WEIGHTS,                  wei_mem },
+            { DNNL_ARG_DST,                      dst_mem },
+            { DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC,     src_sc_mem },
+            { DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, wei_sc_mem },
+            { DNNL_ARG_SCRATCHPAD,               scratchpad_mem },
+        });
+#else
+        GGML_UNUSED(ctx); GGML_UNUSED(m); GGML_UNUSED(n); GGML_UNUSED(k);
+        GGML_UNUSED(a_s8); GGML_UNUSED(a_sc_ab); GGML_UNUSED(b_s8); GGML_UNUSED(b_sc_ab);
+        GGML_UNUSED(c); GGML_UNUSED(q);
+        GGML_ABORT("row_gemm_s8_gs256 requires oneDNN >= 3.6");
+#endif
     }
 };
 

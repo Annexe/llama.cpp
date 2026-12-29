@@ -1,5 +1,6 @@
 #include "convert.hpp"
 #include "dequantize.hpp"
+#include "layout.hpp"
 #include "presets.hpp"
 
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
@@ -881,3 +882,259 @@ to_fp16_nc_sycl_t ggml_get_to_fp16_nc_sycl(ggml_type type) {
             return nullptr;
     }
 }
+
+#if GGML_SYCL_DNNL
+static inline void quantize_tile_to_s8_gs256(sycl::sub_group sg, int l, const float (&vals)[16], float amax,
+                                             int8_t * __restrict__ dst_tile, float * __restrict__ dst_sc) {
+    amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+    const float sc_out = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+    const float inv_sc = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    int8_t q8[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        int iv = (int) sycl::rint(vals[i] * inv_sc);
+        iv = iv > 127 ? 127 : (iv < -127 ? -127 : iv);
+        q8[i] = (int8_t) iv;
+    }
+    *reinterpret_cast<sycl::int4 *>(dst_tile) = *reinterpret_cast<const sycl::int4 *>(q8);
+    if (l == 0) {
+        *dst_sc = sc_out;
+    }
+}
+
+template <bool REORDERED>
+static void dequantize_q4_K_to_s8_gs256_impl(const void * __restrict__ src0,
+                                             int8_t * __restrict__ dst_s8,
+                                             float * __restrict__ dst_sc_ab,
+                                             int64_t M, int64_t K, dpct::queue_ptr stream) {
+    using layout = ggml_sycl_layout<block_q4_K>;
+    static_assert(sizeof(block_q4_K) == 144 &&
+                  offsetof(block_q4_K, dm) == layout::seg[layout::DM].aos &&
+                  offsetof(block_q4_K, scales) == layout::seg[layout::SC].aos &&
+                  offsetof(block_q4_K, qs) == layout::seg[layout::QS].aos);
+    const size_t bpr = (size_t) (K / QK_K);
+    const size_t nb  = (size_t) M * bpr;
+    if (nb == 0) {
+        return;
+    }
+    const size_t wg_sgs = 16;
+    const size_t wg     = wg_sgs * 16;
+    const size_t global = ((nb + wg_sgs - 1) / wg_sgs) * wg;
+    const uint8_t * base = static_cast<const uint8_t *>(src0);
+    stream->parallel_for(sycl::nd_range<1>(global, wg),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const size_t ib = it.get_global_id(0) >> 4;
+            if (ib >= nb) {
+                return;
+            }
+            auto sg = it.get_sub_group();
+            const int l   = (int) sg.get_local_id()[0];
+            const int g32 = l >> 1;
+
+            const uint8_t * scp;
+            const uint8_t * qsp;
+            sycl::half2 dm_v;
+            if constexpr (REORDERED) {
+                qsp  = base + ib * layout::seg[layout::QS].size;
+                scp  = base + nb * layout::seg[layout::QS].size + ib * layout::seg[layout::SC].size;
+                dm_v = *reinterpret_cast<const sycl::half2 *>(
+                    base + nb * (layout::seg[layout::QS].size + layout::seg[layout::SC].size) +
+                    ib * layout::seg[layout::DM].size);
+            } else {
+                const uint8_t * blk = base + ib * sizeof(block_q4_K);
+                dm_v = *reinterpret_cast<const sycl::half2 *>(blk + layout::seg[layout::DM].aos);
+                scp  = blk + layout::seg[layout::SC].aos;
+                qsp  = blk + layout::seg[layout::QS].aos;
+            }
+
+            const uint8_t sv = g32 < 4 ? (scp[g32] & 63) : ((scp[g32 + 4] & 0xF) | ((scp[g32 - 4] >> 6) << 4));
+            const uint8_t mv = g32 < 4 ? (scp[g32 + 4] & 63) : ((scp[g32 + 4] >> 4) | ((scp[g32] >> 6) << 4));
+            const float d  = (float) dm_v.x() * (float) sv;
+            const float mn = (float) dm_v.y() * (float) mv;
+
+            const sycl::uint4 raw = *reinterpret_cast<const sycl::uint4 *>(qsp + (l >> 2) * 32 + (l & 1) * 16);
+            const int sh = ((l >> 1) & 1) * 4;
+            const uint32_t u[4] = { raw.x(), raw.y(), raw.z(), raw.w() };
+            float vals[16];
+            float amax = 0.0f;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float v0 = d * (float) ((u[c] >> (0  + sh)) & 0xF) - mn;
+                const float v1 = d * (float) ((u[c] >> (8  + sh)) & 0xF) - mn;
+                const float v2 = d * (float) ((u[c] >> (16 + sh)) & 0xF) - mn;
+                const float v3 = d * (float) ((u[c] >> (24 + sh)) & 0xF) - mn;
+                vals[c * 4 + 0] = v0;
+                vals[c * 4 + 1] = v1;
+                vals[c * 4 + 2] = v2;
+                vals[c * 4 + 3] = v3;
+                amax = sycl::fmax(amax, sycl::fmax(sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)),
+                                                   sycl::fmax(sycl::fabs(v2), sycl::fabs(v3))));
+            }
+            const size_t row = ib / bpr;
+            const size_t sb  = ib - row * bpr;
+            quantize_tile_to_s8_gs256(sg, l, vals, amax,
+                                      dst_s8 + row * (size_t) K + sb * QK_K + l * 16,
+                                      dst_sc_ab + sb * (size_t) M + row);
+        });
+}
+
+template <bool REORDERED>
+static void dequantize_q8_0_to_s8_gs256_impl(const void * __restrict__ src0,
+                                             int8_t * __restrict__ dst_s8,
+                                             float * __restrict__ dst_sc_ab,
+                                             int64_t M, int64_t K, dpct::queue_ptr stream) {
+    using layout = ggml_sycl_layout<block_q8_0>;
+    static_assert(sizeof(block_q8_0) == 34 &&
+                  offsetof(block_q8_0, d) == layout::seg[layout::D].aos &&
+                  offsetof(block_q8_0, qs) == layout::seg[layout::QS].aos);
+    const size_t bpr    = (size_t) (K / QK_K);
+    const size_t nb     = (size_t) M * bpr;
+    const size_t nb_q8  = nb * (QK_K / QK8_0);
+    if (nb == 0) {
+        return;
+    }
+    const size_t wg_sgs = 16;
+    const size_t wg     = wg_sgs * 16;
+    const size_t global = ((nb + wg_sgs - 1) / wg_sgs) * wg;
+    const uint8_t * base = static_cast<const uint8_t *>(src0);
+    stream->parallel_for(sycl::nd_range<1>(global, wg),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const size_t ib = it.get_global_id(0) >> 4;
+            if (ib >= nb) {
+                return;
+            }
+            auto sg = it.get_sub_group();
+            const int l       = (int) sg.get_local_id()[0];
+            const size_t iq8  = ib * (QK_K / QK8_0) + (size_t) (l >> 1);
+            const int off     = (l & 1) * 16;
+
+            float d_v;
+            const int8_t * qp;
+            if constexpr (REORDERED) {
+                qp  = reinterpret_cast<const int8_t *>(base + iq8 * layout::seg[layout::QS].size + off);
+                d_v = (float) reinterpret_cast<const sycl::half *>(base + nb_q8 * layout::seg[layout::QS].size)[iq8];
+            } else {
+                const uint8_t * blk = base + iq8 * sizeof(block_q8_0);
+                d_v = (float) *reinterpret_cast<const sycl::half *>(blk + layout::seg[layout::D].aos);
+                qp  = reinterpret_cast<const int8_t *>(blk + layout::seg[layout::QS].aos + off);
+            }
+
+            float vals[16];
+            float amax = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const float v = d_v * (float) qp[i];
+                vals[i] = v;
+                amax = sycl::fmax(amax, sycl::fabs(v));
+            }
+            const size_t row = ib / bpr;
+            const size_t sb  = ib - row * bpr;
+            quantize_tile_to_s8_gs256(sg, l, vals, amax,
+                                      dst_s8 + row * (size_t) K + sb * QK_K + l * 16,
+                                      dst_sc_ab + sb * (size_t) M + row);
+        });
+}
+
+bool ggml_sycl_w8a8_supports_type(ggml_type type) {
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q8_0;
+}
+
+void ggml_sycl_dequantize_to_s8_gs256(ggml_type type, const void * __restrict__ src0, bool reordered,
+                                      int8_t * __restrict__ dst_s8, float * __restrict__ dst_sc_ab,
+                                      int64_t M, int64_t K, dpct::queue_ptr stream) {
+    GGML_ASSERT(K % QK_K == 0);
+    switch (type) {
+        case GGML_TYPE_Q4_K:
+            if (reordered) dequantize_q4_K_to_s8_gs256_impl<true>(src0, dst_s8, dst_sc_ab, M, K, stream);
+            else           dequantize_q4_K_to_s8_gs256_impl<false>(src0, dst_s8, dst_sc_ab, M, K, stream);
+            break;
+        case GGML_TYPE_Q8_0:
+            if (reordered) dequantize_q8_0_to_s8_gs256_impl<true>(src0, dst_s8, dst_sc_ab, M, K, stream);
+            else           dequantize_q8_0_to_s8_gs256_impl<false>(src0, dst_s8, dst_sc_ab, M, K, stream);
+            break;
+        default:
+            GGML_ABORT("ggml_sycl_dequantize_to_s8_gs256: unsupported type %s\n", ggml_type_name(type));
+    }
+}
+
+template <bool ALIGNED>
+static void quantize_f32_to_s8_gs256_impl(const float * __restrict__ src,
+                                          int8_t * __restrict__ dst_s8,
+                                          float * __restrict__ dst_sc_ab,
+                                          int64_t N, int64_t K, dpct::queue_ptr stream) {
+    const size_t bpr      = (size_t) (K / QK_K);
+    const size_t total_sb = (size_t) N * bpr;
+    if (total_sb == 0) {
+        return;
+    }
+    const size_t wg_sgs = 8;
+    const size_t wg     = wg_sgs * 16;
+    const size_t global = ((total_sb + wg_sgs - 1) / wg_sgs) * wg;
+    stream->parallel_for(sycl::nd_range<1>(global, wg),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const size_t sb_idx = it.get_global_id(0) >> 4;
+            if (sb_idx >= total_sb) {
+                return;
+            }
+            auto sg = it.get_sub_group();
+            const int l     = (int) sg.get_local_id()[0];
+            const size_t n  = sb_idx / bpr;
+            const size_t sb = sb_idx - n * bpr;
+            float vals[16];
+            float amax = 0.0f;
+            if constexpr (ALIGNED) {
+                const sycl::float4 * xp4 = reinterpret_cast<const sycl::float4 *>(src + n * (size_t) K + sb * QK_K);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const sycl::float4 v = xp4[c * 16 + l];
+                    vals[c * 4 + 0] = v.x();
+                    vals[c * 4 + 1] = v.y();
+                    vals[c * 4 + 2] = v.z();
+                    vals[c * 4 + 3] = v.w();
+                    amax = sycl::fmax(amax, sycl::fmax(sycl::fmax(sycl::fabs(v.x()), sycl::fabs(v.y())),
+                                                       sycl::fmax(sycl::fabs(v.z()), sycl::fabs(v.w()))));
+                }
+                amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                const float sc_out = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+                const float inv_sc = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                uint32_t * out_u32 = reinterpret_cast<uint32_t *>(dst_s8 + n * (size_t) K + sb * QK_K);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    uint32_t w = 0u;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        int iv = (int) sycl::rint(vals[c * 4 + i] * inv_sc);
+                        iv = iv > 127 ? 127 : (iv < -127 ? -127 : iv);
+                        w |= ((uint32_t) (uint8_t) (int8_t) iv) << (8 * i);
+                    }
+                    out_u32[c * 16 + l] = w;
+                }
+                if (l == 0) {
+                    dst_sc_ab[n * bpr + sb] = sc_out;
+                }
+            } else {
+                const float * xp = src + n * (size_t) K + sb * QK_K + l * 16;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    const float v = xp[i];
+                    vals[i] = v;
+                    amax = sycl::fmax(amax, sycl::fabs(v));
+                }
+                quantize_tile_to_s8_gs256(sg, l, vals, amax,
+                                          dst_s8 + n * (size_t) K + sb * QK_K + l * 16,
+                                          dst_sc_ab + n * bpr + sb);
+            }
+        });
+}
+
+void ggml_sycl_quantize_f32_to_s8_gs256(const float * __restrict__ src,
+                                        int8_t * __restrict__ dst_s8, float * __restrict__ dst_sc_ab,
+                                        int64_t N, int64_t K, dpct::queue_ptr stream) {
+    GGML_ASSERT(K % QK_K == 0);
+    if ((((uintptr_t) src) & 15) == 0) {
+        quantize_f32_to_s8_gs256_impl<true>(src, dst_s8, dst_sc_ab, N, K, stream);
+    } else {
+        quantize_f32_to_s8_gs256_impl<false>(src, dst_s8, dst_sc_ab, N, K, stream);
+    }
+}
+#endif
