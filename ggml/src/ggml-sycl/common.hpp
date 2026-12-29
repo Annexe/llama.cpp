@@ -288,7 +288,7 @@ typedef sycl::float2 dfloat2;
 #define GGML_SYCL_XMX_MAX_COLS_DEFAULT 80
 
 // most columns the fused gate and up XMX kernel is built for, GGML_SYCL_XMX_GLU_MAX_COLS can only lower this limit
-#define GGML_SYCL_XMX_GLU_MAX_COLS 16
+#define GGML_SYCL_XMX_GLU_MAX_COLS 24
 
 static inline bool ggml_sycl_xmx_supports_type(ggml_type type) {
     switch (type) {

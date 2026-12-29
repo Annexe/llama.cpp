@@ -604,7 +604,7 @@ constexpr int XMX_FUSED_CHUNK = GGML_SYCL_XMX_GLU_MAX_COLS;  // widest launch of
 
 // threads that split K for one tile, sized so that the shared memory stays small
 template <int NC> constexpr int xmx_n_split() {
-    return NC <= 8 ? 32 : (NC == 16 ? 16 : 8);
+    return NC <= 8 ? 32 : (NC == 16 ? 16 : (NC == 24 ? 12 : 8));
 }
 
 inline bool xmx_supported(const void * vx, const int ncols) {
@@ -1384,7 +1384,7 @@ static void xmx_mul_mat_ncols(const void *    vx,
         const int    n  = std::min(chunk_max, ncols_dst - c0);
         const char * y  = vy + (size_t) c0 * stride_y_bytes;
         float *      d  = dst + (size_t) c0 * ldd;
-        const int    nc = n > 32 ? 64 : (n > 16 ? 32 : (n > 8 ? 16 : n));
+        const int    nc = n > 32 ? 64 : (n > 24 ? 32 : (n > 16 ? 24 : (n > 8 ? 16 : n)));
         switch (nc) {
 #define XMX_CASE(N)                                                                                              \
     case N:                                                                                                      \
@@ -1407,6 +1407,7 @@ static void xmx_mul_mat_ncols(const void *    vx,
         }                                                                                                            \
         break
             XMX_CASE_WIDE(16);
+            XMX_CASE_WIDE(24);
             XMX_CASE_WIDE(32);
             XMX_CASE_WIDE(64);
 #undef XMX_CASE_WIDE
