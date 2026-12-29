@@ -816,14 +816,16 @@ llama_context::~llama_context() {
 
 bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
     const char * func = __func__;
-    auto resolve = [&](const llm_fused_op_probe & probe, bool & enabled) {
+    auto resolve = [&](const llm_fused_op_probe & probe, bool & enabled, uint32_t probe_n_seqs = 0) {
         if (!enabled) {
             return;
         }
 
-        const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
+        const uint32_t n_seqs_cur     = probe_n_seqs > 0 ? probe_n_seqs : n_seqs;
+        const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs_cur;
+        const uint32_t n_out_probe    = probe_n_seqs > 0 ? n_seqs_cur : n_tokens_probe;
 
-        auto * gf = graph_reserve(n_tokens_probe, n_seqs, n_tokens_probe, mctx, true);
+        auto * gf = graph_reserve(n_tokens_probe, n_seqs_cur, n_out_probe, mctx, true);
         if (!gf) {
             throw std::runtime_error(std::string("failed to reserve graph for ") + probe.name + " check");
         }
@@ -880,6 +882,23 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     if (cparams.auto_fkvr) {
         cparams.fused_kv_rows = cparams.flash_attn;
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
+        if (cparams.fused_kv_rows) {
+            const uint32_t max_tok = std::min(cparams.n_ctx, cparams.n_ubatch);
+            uint32_t probe_seqs = n_seqs;
+            uint32_t n_tok_per_seq = std::min<uint32_t>(std::max<uint32_t>(1u, max_tok / probe_seqs), 128u);
+            if (cparams.kv_unified && n_tok_per_seq < 64u && max_tok >= 64u) {
+                probe_seqs = 1u;
+                n_tok_per_seq = std::min<uint32_t>(max_tok, 128u);
+            }
+            if (n_tok_per_seq > 1u) {
+                const llm_fused_op_probe kv_rows_prefill_probe = {
+                    /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
+                    /*.name             =*/ "Flash Attention over K/V rows (prefill)",
+                    /*.n_tokens_per_seq =*/ n_tok_per_seq,
+                };
+                resolve(kv_rows_prefill_probe, cparams.fused_kv_rows, probe_seqs);
+            }
+        }
         if (cparams.fused_kv_rows && cparams.kv_unified) {
             for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
                 if (node.op == LLM_FUSED_OP_FLASH_ATTN) {
