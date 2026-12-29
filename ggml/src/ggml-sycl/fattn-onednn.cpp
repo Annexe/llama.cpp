@@ -81,7 +81,7 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
         if (!k_ok || !v_ok) {
             return false;
         }
-        if (use_shape_limit && (Q->ne[1] < 32 || n_kv < 1024)) {
+        if (use_shape_limit && (Q->ne[1] < 32 || n_kv < 128)) {
             return false;
         }
         for (const ggml_tensor * t : {K, V}) {
