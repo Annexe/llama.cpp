@@ -1412,6 +1412,130 @@ void ggml_sycl_swiglu_to_f16(ggml_backend_sycl_context & ctx, const ggml_tensor 
     }
 }
 
+template <bool ALIGNED>
+static void swiglu_to_s8_gs256_impl(dpct::queue_ptr main_stream,
+                                    const float * __restrict__ x_ptr,
+                                    const float * __restrict__ g_ptr,
+                                    int8_t * __restrict__ dst_s8,
+                                    float * __restrict__ dst_sc_ab,
+                                    size_t nrows, size_t n, size_t o0, size_t o1) {
+    const size_t bpr      = n / QK_K;
+    const size_t total_sb = nrows * bpr;
+    if (total_sb == 0) {
+        return;
+    }
+    const size_t wg_sgs = 8;
+    const size_t wg     = wg_sgs * 16;
+    const size_t global = ((total_sb + wg_sgs - 1) / wg_sgs) * wg;
+    main_stream->parallel_for(sycl::nd_range<1>(global, wg),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const size_t sb_idx = it.get_global_id(0) >> 4;
+            if (sb_idx >= total_sb) {
+                return;
+            }
+            auto sg = it.get_sub_group();
+            const int l       = (int) sg.get_local_id()[0];
+            const size_t row  = sb_idx / bpr;
+            const size_t sb   = sb_idx - row * bpr;
+            float vals[16];
+            float amax = 0.0f;
+            if constexpr (ALIGNED) {
+                const sycl::float4 * xp4 = reinterpret_cast<const sycl::float4 *>(x_ptr + row * o0 + sb * QK_K);
+                const sycl::float4 * gp4 = reinterpret_cast<const sycl::float4 *>(g_ptr + row * o1 + sb * QK_K);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const sycl::float4 xv = xp4[c * 16 + l];
+                    const sycl::float4 gv = gp4[c * 16 + l];
+                    const float v0 = op_silu(xv.x()) * gv.x();
+                    const float v1 = op_silu(xv.y()) * gv.y();
+                    const float v2 = op_silu(xv.z()) * gv.z();
+                    const float v3 = op_silu(xv.w()) * gv.w();
+                    vals[c * 4 + 0] = v0;
+                    vals[c * 4 + 1] = v1;
+                    vals[c * 4 + 2] = v2;
+                    vals[c * 4 + 3] = v3;
+                    amax = sycl::fmax(amax, sycl::fmax(sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)),
+                                                       sycl::fmax(sycl::fabs(v2), sycl::fabs(v3))));
+                }
+            } else {
+                const size_t k0   = sb * QK_K + (size_t) l * 16;
+                const float * xp  = x_ptr + row * o0 + k0;
+                const float * gp  = g_ptr + row * o1 + k0;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    const float v = op_silu(xp[i]) * gp[i];
+                    vals[i] = v;
+                    amax = sycl::fmax(amax, sycl::fabs(v));
+                }
+            }
+            amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+            const float sc_out = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+            const float inv_sc = amax > 0.0f ? (127.0f / amax) : 0.0f;
+            if constexpr (ALIGNED) {
+                uint32_t * out_u32 = reinterpret_cast<uint32_t *>(dst_s8 + row * n + sb * QK_K);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    uint32_t w = 0u;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        int iv = (int) sycl::rint(vals[c * 4 + i] * inv_sc);
+                        iv = iv > 127 ? 127 : (iv < -127 ? -127 : iv);
+                        w |= ((uint32_t) (uint8_t) (int8_t) iv) << (8 * i);
+                    }
+                    out_u32[c * 16 + l] = w;
+                }
+            } else {
+                const size_t k0 = sb * QK_K + (size_t) l * 16;
+                int8_t q8[16];
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    int iv = (int) sycl::rint(vals[i] * inv_sc);
+                    iv = iv > 127 ? 127 : (iv < -127 ? -127 : iv);
+                    q8[i] = (int8_t) iv;
+                }
+                *reinterpret_cast<sycl::int4 *>(dst_s8 + row * n + k0) =
+                    *reinterpret_cast<const sycl::int4 *>(q8);
+            }
+            if (l == 0) {
+                dst_sc_ab[row * bpr + sb] = sc_out;
+            }
+        });
+}
+
+void ggml_sycl_swiglu_to_s8_gs256(ggml_backend_sycl_context & ctx, const ggml_tensor * glu,
+                                  int8_t * dst_s8, float * dst_sc_ab) {
+    scope_op_debug_print scope_dbg_print(__func__, glu, /*num_src=*/2);
+    const ggml_tensor * src0 = glu->src[0];
+    const ggml_tensor * src1 = glu->src[1];
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && glu->type == GGML_TYPE_F32);
+    GGML_ASSERT(!src1 || src1->type == GGML_TYPE_F32);
+
+    const uint64_t k       = (uint64_t) ggml_nelements(glu);
+    const uint64_t n       = (uint64_t) (src1 ? src0->ne[0] : src0->ne[0] / 2);
+    GGML_ASSERT(n > 0 && n % QK_K == 0);
+    const uint64_t nrows   = k / n;
+    const uint64_t o0      = (uint64_t) (src0->nb[1] / sizeof(float));
+    const uint64_t o1      = (uint64_t) ((src1 ? src1->nb[1] : src0->nb[1]) / sizeof(float));
+    const int32_t  swapped = ((const int32_t *) glu->op_params)[1];
+
+    const float * x_ptr = (const float *) src0->data;
+    const float * g_ptr = (const float *) (src1 ? src1->data : src0->data);
+    if (!src1) {
+        x_ptr += swapped ? n : 0;
+        g_ptr += swapped ? 0 : n;
+    }
+
+    dpct::queue_ptr main_stream = ctx.stream();
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    const bool aligned = ((((uintptr_t) x_ptr | (uintptr_t) g_ptr) & 15) == 0) &&
+                         ((o0 & 3) == 0) && ((o1 & 3) == 0);
+    if (aligned) {
+        swiglu_to_s8_gs256_impl<true>(main_stream, x_ptr, g_ptr, dst_s8, dst_sc_ab, nrows, n, o0, o1);
+    } else {
+        swiglu_to_s8_gs256_impl<false>(main_stream, x_ptr, g_ptr, dst_s8, dst_sc_ab, nrows, n, o0, o1);
+    }
+}
+
 void ggml_sycl_swiglu_oai(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
     ggml_sycl_op_swiglu_oai(ctx, dst);

@@ -826,6 +826,69 @@ struct ggml_backend_sycl_context {
             }
         }
     } src1_f16_cache;
+
+    // 1-entry cache for F32->S8 (gs=256, f32 scales ab) src1 conversions reused across
+    // sibling mul_mat ops under GGML_SYCL_W8A8_ONEDNN=1.
+    struct src1_s8_cache_t {
+        const void * src_ptr   = nullptr;
+        size_t       src_bytes = 0;
+        int64_t      N         = 0;
+        int64_t      K         = 0;
+        queue_ptr    stream    = nullptr;
+        int8_t *     buf_s8    = nullptr;
+        size_t       cap_s8    = 0;
+        float *      buf_sc    = nullptr;
+        size_t       cap_sc    = 0;
+        bool         valid     = false;
+
+        ~src1_s8_cache_t() {
+            if (stream != nullptr) {
+                if (buf_s8 != nullptr) sycl::free(buf_s8, *stream);
+                if (buf_sc != nullptr) sycl::free(buf_sc, *stream);
+            }
+        }
+
+        void ensure_cap(size_t ne_s8, size_t ne_sc, queue_ptr s) {
+            if (cap_s8 < ne_s8 || cap_sc < ne_sc || stream != s) {
+                if (stream != nullptr && (buf_s8 != nullptr || buf_sc != nullptr)) {
+                    stream->wait_and_throw();
+                    if (buf_s8 != nullptr) sycl::free(buf_s8, *stream);
+                    if (buf_sc != nullptr) sycl::free(buf_sc, *stream);
+                    buf_s8 = nullptr;
+                    buf_sc = nullptr;
+                    cap_s8 = 0;
+                    cap_sc = 0;
+                }
+                buf_s8 = sycl::malloc_device<int8_t>(ne_s8, *s);
+                buf_sc = sycl::malloc_device<float>(ne_sc, *s);
+                cap_s8 = ne_s8;
+                cap_sc = ne_sc;
+                stream = s;
+                valid  = false;
+            }
+        }
+
+        void invalidate() {
+            valid     = false;
+            src_ptr   = nullptr;
+            src_bytes = 0;
+            N         = 0;
+            K         = 0;
+        }
+
+        void invalidate_if_overlaps(const void * ptr, size_t bytes) {
+            if (!valid || ptr == nullptr || bytes == 0) {
+                return;
+            }
+            const uintptr_t a0 = (uintptr_t) src_ptr;
+            const uintptr_t a1 = a0 + src_bytes;
+            const uintptr_t b0 = (uintptr_t) ptr;
+            const uintptr_t b1 = b0 + bytes;
+            if (a0 < b1 && b0 < a1) {
+                invalidate();
+            }
+        }
+    } src1_s8_cache;
 };
 
 // common device functions
