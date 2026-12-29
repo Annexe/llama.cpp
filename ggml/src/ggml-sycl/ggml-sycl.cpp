@@ -8769,6 +8769,10 @@ struct ggml_backend_sycl_comm_context {
     sycl::event              sycl_prod_ev[2][L0_P2P_EV_RING];
     sycl::event              sycl_cons_ev[2][L0_P2P_EV_RING];
     bool                     l0_p2p_ready   = false;
+    bool                     l0_oneway      = false;
+    // Per-(device, buf_slot) last one-way copy/consumer events to protect buffer reuse without host sync.
+    sycl::event              oneway_copy_ev[2][L0_P2P_BUF_SLOTS];
+    sycl::event              oneway_cons_ev[2][L0_P2P_BUF_SLOTS];
 
     void free_l0() {
         for (int i = 0; i < 2; ++i) {
@@ -8782,6 +8786,10 @@ struct ggml_backend_sycl_comm_context {
                 sycl_copy_ev[i][e] = sycl::event{};
                 sycl_prod_ev[i][e] = sycl::event{};
                 sycl_cons_ev[i][e] = sycl::event{};
+            }
+            for (int b = 0; b < L0_P2P_BUF_SLOTS; ++b) {
+                oneway_copy_ev[i][b] = sycl::event{};
+                oneway_cons_ev[i][b] = sycl::event{};
             }
         }
         for (int i = 0; i < 2; ++i) {
@@ -8898,6 +8906,50 @@ static void ggml_sycl_comm_exchange_l0_p2p(
     wait0[1] = comm->sycl_copy_ev[1][ev_idx];
     wait1[0] = comm->sycl_copy_ev[1][ev_idx];
     wait1[1] = comm->sycl_copy_ev[0][ev_idx];
+}
+
+// One-way async broadcast when only one GPU has GGML_TENSOR_FLAG_COMPUTE set.
+// Active GPU stages locally into buf_src[b] and immediately proceeds to its next op;
+// inactive GPU waits on sycl_copy_ev[src][ev_idx] to receive the copy/decompressed data.
+static sycl::event ggml_sycl_comm_broadcast_l0_p2p(
+        ggml_backend_sycl_comm_context * comm, int src_idx, queue_ptr q_src,
+        void * dst_buf, const void * src_buf, size_t nbytes,
+        const sycl::event & e_prod_src, uint32_t ev_idx, uint32_t buf_slot) {
+    const int dst_idx = 1 - src_idx;
+    const sycl::context sctx = q_src->get_context();
+
+    if (comm->l0_step >= (uint64_t) ggml_backend_sycl_comm_context::L0_P2P_EV_RING) {
+        comm->sycl_cons_ev[0][ev_idx].wait();
+        comm->sycl_cons_ev[1][ev_idx].wait();
+        comm->sycl_copy_ev[0][ev_idx] = sycl::event{};
+        comm->sycl_copy_ev[1][ev_idx] = sycl::event{};
+        const ze_result_t rr0 = zeEventHostReset(comm->l0_copy_ev[0][ev_idx]);
+        const ze_result_t rr1 = zeEventHostReset(comm->l0_copy_ev[1][ev_idx]);
+        if (rr0 != ZE_RESULT_SUCCESS || rr1 != ZE_RESULT_SUCCESS) {
+            GGML_ABORT("[SYCL] comm_broadcast: zeEventHostReset failed (0x%x, 0x%x)", (unsigned) rr0, (unsigned) rr1);
+        }
+        comm->sycl_copy_ev[0][ev_idx] = sycl::make_event<sycl::backend::ext_oneapi_level_zero>(
+            { comm->l0_copy_ev[0][ev_idx], sycl::ext::oneapi::level_zero::ownership::keep }, sctx);
+        comm->sycl_copy_ev[1][ev_idx] = sycl::make_event<sycl::backend::ext_oneapi_level_zero>(
+            { comm->l0_copy_ev[1][ev_idx], sycl::ext::oneapi::level_zero::ownership::keep }, sctx);
+    }
+
+    const size_t flush_bytes = std::min<size_t>(nbytes, (size_t) 4);
+    comm->sycl_prod_ev[src_idx][ev_idx] = e_prod_src;
+    comm->sycl_prod_ev[dst_idx][ev_idx] = sycl::event{};
+    ze_event_handle_t ze_p = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(comm->sycl_prod_ev[src_idx][ev_idx]);
+
+    const ze_result_t r0 = zeCommandListAppendMemoryCopy(comm->l0_copy_imm[src_idx], dst_buf, src_buf, nbytes, nullptr, 1, &ze_p);
+    const ze_result_t r1 = zeCommandListAppendMemoryCopy(comm->l0_copy_imm[src_idx], comm->l0_flush_buf[src_idx],
+                                                         (const uint8_t *) dst_buf + nbytes - flush_bytes, flush_bytes,
+                                                         comm->l0_copy_ev[src_idx][ev_idx], 0, nullptr);
+    if (r0 != ZE_RESULT_SUCCESS || r1 != ZE_RESULT_SUCCESS) {
+        GGML_ABORT("[SYCL] comm_broadcast: zeCommandListAppendMemoryCopy failed (0x%x, 0x%x)", (unsigned) r0, (unsigned) r1);
+    }
+
+    comm->sycl_cons_ev[src_idx][ev_idx] = comm->sycl_copy_ev[src_idx][ev_idx];
+    comm->oneway_copy_ev[src_idx][buf_slot] = comm->sycl_copy_ev[src_idx][ev_idx];
+    return comm->sycl_copy_ev[src_idx][ev_idx];
 }
 #endif
 
@@ -9039,8 +9091,9 @@ void * ggml_backend_sycl_comm_init(ggml_backend_t * backends, size_t n_backends)
                 }
                 if (ok) {
                     ctx->l0_p2p_ready = true;
-                    GGML_LOG_INFO("[SYCL] comm_exchange: device-side L0 P2P PUSH enabled (ord=%u,%u)\n",
-                                  chosen_ord[0], chosen_ord[1]);
+                    ctx->l0_oneway = ggml_sycl_get_env("GGML_SYCL_COMM_ONEWAY", 0) != 0;
+                    GGML_LOG_INFO("[SYCL] comm_exchange: device-side L0 P2P PUSH enabled (ord=%u,%u, oneway=%d)\n",
+                                  chosen_ord[0], chosen_ord[1], (int) ctx->l0_oneway);
                 } else {
                     ctx->free_l0();
                 }
@@ -9133,12 +9186,20 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
         q1->memset(tensors[1]->data, 0, nbytes);
         return true;
     }
+#ifdef GGML_SYCL_HAS_L0_P2P
+    const bool use_oneway = comm_ctx->l0_p2p_ready && comm_ctx->l0_oneway && (compute0 != compute1);
+    if (!use_oneway) {
+        if (!compute0) { q0->memset(tensors[0]->data, 0, nbytes); }
+        if (!compute1) { q1->memset(tensors[1]->data, 0, nbytes); }
+    }
+#else
     if (!compute0) {
         q0->memset(tensors[0]->data, 0, nbytes);
     }
     if (!compute1) {
         q1->memset(tensors[1]->data, 0, nbytes);
     }
+#endif
 
     // Grow per-device byte buffers if needed (4 * nelem bytes each).
     if (comm_ctx->buf_nelem < nelem) {
@@ -9161,14 +9222,97 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
     }
 #ifdef GGML_SYCL_HAS_L0_P2P
     const bool     use_l0_p2p = comm_ctx->l0_p2p_ready;
+    const uint32_t buf_slot   = use_l0_p2p
+        ? (uint32_t) (comm_ctx->l0_step % ggml_backend_sycl_comm_context::L0_P2P_BUF_SLOTS)
+        : 0;
     const size_t   slot_off   = use_l0_p2p
-        ? (size_t) (comm_ctx->l0_step % ggml_backend_sycl_comm_context::L0_P2P_BUF_SLOTS) * (size_t) comm_ctx->buf_nelem * 4
+        ? (size_t) buf_slot * (size_t) comm_ctx->buf_nelem * 4
         : 0;
     const uint32_t ev_idx     = use_l0_p2p
         ? (uint32_t) (comm_ctx->l0_step % ggml_backend_sycl_comm_context::L0_P2P_EV_RING)
         : 0;
     uint8_t * buf0 = comm_ctx->buf0->get() + slot_off;
     uint8_t * buf1 = comm_ctx->buf1->get() + slot_off;
+    if (use_oneway) {
+        const int src_idx = compute0 ? 0 : 1;
+        const int dst_idx = 1 - src_idx;
+        queue_ptr q_src   = src_idx == 0 ? q0 : q1;
+        queue_ptr q_dst   = dst_idx == 0 ? q0 : q1;
+        void * out_src    = tensors[src_idx]->data;
+        void * out_dst    = tensors[dst_idx]->data;
+        uint8_t * b_src   = src_idx == 0 ? buf0 : buf1;
+        uint8_t * b_dst   = dst_idx == 0 ? buf0 : buf1;
+
+        // Guard b_src[buf_slot] and b_dst[buf_slot] against prior in-flight one-way ops on this slot
+        // BEFORE staging into b_src and launching the peer copy into b_dst.
+        std::vector<sycl::event> slot_deps;
+        if (comm_ctx->oneway_copy_ev[src_idx][buf_slot] != sycl::event{}) {
+            slot_deps.push_back(comm_ctx->oneway_copy_ev[src_idx][buf_slot]);
+            comm_ctx->oneway_copy_ev[src_idx][buf_slot] = sycl::event{};
+        }
+        if (comm_ctx->oneway_cons_ev[dst_idx][buf_slot] != sycl::event{}) {
+            slot_deps.push_back(comm_ctx->oneway_cons_ev[dst_idx][buf_slot]);
+            comm_ctx->oneway_cons_ev[dst_idx][buf_slot] = sycl::event{};
+        }
+        if (!slot_deps.empty()) {
+            q_src->ext_oneapi_submit_barrier(slot_deps);
+        }
+
+        if (tensors[0]->type == GGML_TYPE_F16 || nelem < 32768) {
+            sycl::event e_stage = q_src->memcpy(b_src, out_src, nbytes);
+            sycl::event e_copy = ggml_sycl_comm_broadcast_l0_p2p(
+                comm_ctx, src_idx, q_src, b_dst, b_src, nbytes, e_stage, ev_idx, buf_slot);
+            sycl::event e_dst = q_dst->submit([&](sycl::handler & h) {
+                h.depends_on(e_copy);
+                h.memcpy(out_dst, b_dst, nbytes);
+            });
+            comm_ctx->sycl_cons_ev[dst_idx][ev_idx] = e_dst;
+            comm_ctx->oneway_cons_ev[dst_idx][buf_slot] = e_dst;
+            comm_ctx->l0_step++;
+            return true;
+        }
+
+        // BF16 one-way broadcast for large F32 tensors (preserves 2x PCIe bandwidth savings).
+        const float * f32_src = (const float *) out_src;
+        float *       f32_dst = (float *) out_dst;
+        uint16_t *    outbox_src = (uint16_t *) b_src;
+        uint16_t *    inbox_dst  = (uint16_t *) b_dst;
+        sycl::event e_comp = q_src->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
+            outbox_src[i] = (uint16_t) (sycl::bit_cast<uint32_t>(f32_src[i]) >> 16);
+        });
+        const size_t bf16_bytes = nelem * sizeof(uint16_t);
+        sycl::event e_copy = ggml_sycl_comm_broadcast_l0_p2p(
+            comm_ctx, src_idx, q_src, inbox_dst, outbox_src, bf16_bytes, e_comp, ev_idx, buf_slot);
+        sycl::event e_dst = q_dst->submit([&](sycl::handler & h) {
+            h.depends_on(e_copy);
+            h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
+                f32_dst[i] = sycl::bit_cast<float>(((uint32_t) inbox_dst[i]) << 16);
+            });
+        });
+        comm_ctx->sycl_cons_ev[dst_idx][ev_idx] = e_dst;
+        comm_ctx->oneway_cons_ev[dst_idx][buf_slot] = e_dst;
+        comm_ctx->l0_step++;
+        return true;
+    }
+    // Symmetric path: ensure any prior one-way ops touching this buf_slot finish first.
+    if (use_l0_p2p) {
+        if (comm_ctx->oneway_copy_ev[0][buf_slot] != sycl::event{}) {
+            q0->ext_oneapi_submit_barrier({ comm_ctx->oneway_copy_ev[0][buf_slot] });
+            comm_ctx->oneway_copy_ev[0][buf_slot] = sycl::event{};
+        }
+        if (comm_ctx->oneway_copy_ev[1][buf_slot] != sycl::event{}) {
+            q1->ext_oneapi_submit_barrier({ comm_ctx->oneway_copy_ev[1][buf_slot] });
+            comm_ctx->oneway_copy_ev[1][buf_slot] = sycl::event{};
+        }
+        if (comm_ctx->oneway_cons_ev[0][buf_slot] != sycl::event{}) {
+            q1->ext_oneapi_submit_barrier({ comm_ctx->oneway_cons_ev[0][buf_slot] });
+            comm_ctx->oneway_cons_ev[0][buf_slot] = sycl::event{};
+        }
+        if (comm_ctx->oneway_cons_ev[1][buf_slot] != sycl::event{}) {
+            q0->ext_oneapi_submit_barrier({ comm_ctx->oneway_cons_ev[1][buf_slot] });
+            comm_ctx->oneway_cons_ev[1][buf_slot] = sycl::event{};
+        }
+    }
 #else
     uint8_t * buf0 = comm_ctx->buf0->get();
     uint8_t * buf1 = comm_ctx->buf1->get();
