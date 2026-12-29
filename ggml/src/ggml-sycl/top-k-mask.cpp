@@ -2,6 +2,7 @@
 #include "ggml-impl.h"
 
 #include <algorithm>
+#include <climits>
 #include <type_traits>
 #include <cmath>
 #include <cstdint>
@@ -432,6 +433,78 @@ static void top_k_rows_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     const int max_wg_size = ggml_sycl_info().max_work_group_sizes[ctx.device];
     const size_t block_size = static_cast<size_t>(
         max_wg_size > 0 ? std::min(SYCL_TOP_K_MASK_BLOCK_SIZE, max_wg_size) : SYCL_TOP_K_MASK_BLOCK_SIZE);
+
+    if (n_top >= 1 && n_top <= 1024) {
+        int64_t sort_n = 64;
+        while (sort_n < n_top) {
+            sort_n <<= 1;
+        }
+        const size_t sort_wg = static_cast<size_t>(sort_n >> 1);
+        if (sort_wg <= block_size) {
+            const int64_t wg_i = static_cast<int64_t>(sort_wg);
+            stream->submit([&](sycl::handler & cgh) {
+                sycl::local_accessor<int32_t, 1> picks(sycl::range<1>(static_cast<size_t>(sort_n)), cgh);
+                cgh.parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(nrows) * sort_wg),
+                                      sycl::range<1>(sort_wg)),
+                    [=](sycl::nd_item<1> item) {
+                        const int64_t ir  = item.get_group(0);
+                        const int64_t tid = item.get_local_id(0);
+                        const int64_t i1  = ir % ne1;
+                        const int64_t i2  = (ir / ne1) % ne2;
+                        const int64_t i3  = ir / (ne1 * ne2);
+
+                        T             * dst_row   = dst_d   + i1 * sd1 + i2 * sd2 + i3 * sd3;
+                        const int32_t * top_k_row = top_k_d + i1 * sk1 + i2 * sk2 + i3 * sk3;
+
+                        for (int64_t j = tid; j < sort_n; j += wg_i) {
+                            picks[j] = j < n_top ? top_k_row[j * sk0] : INT32_MAX;
+                        }
+                        sycl::group_barrier(item.get_group());
+
+                        for (int64_t k = 2; k <= sort_n; k <<= 1) {
+                            for (int64_t j = k >> 1; j > 0; j >>= 1) {
+                                const int64_t lo = ((tid & ~(j - 1)) << 1) | (tid & (j - 1));
+                                const int64_t hi = lo | j;
+                                const bool    asc = (lo & k) == 0;
+                                const int32_t a   = picks[lo];
+                                const int32_t b   = picks[hi];
+                                if (asc ? (a > b) : (a < b)) {
+                                    picks[lo] = b;
+                                    picks[hi] = a;
+                                }
+                                sycl::group_barrier(item.get_group());
+                            }
+                        }
+
+                        for (int64_t e = tid; e < n_res; e += wg_i) {
+                            int32_t c = -1;
+                            if (e < n_top * n_blk) {
+                                const int32_t p = picks[e / n_blk];
+                                bool live = (p >= 0 && p < n_pick);
+                                if (live && score_d) {
+                                    live = score_d[p * ss0 + i1 * ss1 + i2 * ss2 + i3 * ss3] > -INFINITY;
+                                }
+                                if (live) {
+                                    c = blocks_d ? blocks_d[(e % n_blk) * sb0 + p * sb1] : p;
+                                }
+                            } else if (e < n_top * n_blk + n_extra) {
+                                c = extra_d[(e - n_top * n_blk) * se0 + i1 * se1 + i2 * se2 + i3 * se3];
+                            }
+                            if (c < 0 || c >= n_kv) {
+                                c = -1;
+                            }
+                            if constexpr (std::is_same_v<T, int32_t>) {
+                                dst_row[e] = c;
+                            } else {
+                                dst_row[e] = static_cast<T>(c >= 0 ? 0.0f : -INFINITY);
+                            }
+                        }
+                    });
+            });
+            return;
+        }
+    }
 
     const size_t n_blocks_y = static_cast<size_t>((n_res + static_cast<int64_t>(block_size) - 1) / static_cast<int64_t>(block_size));
     const bool   use_slm    = n_top <= 4096;
