@@ -1,5 +1,7 @@
 #include <cfloat>
+#include <cstdint>
 #include <initializer_list>
+#include <utility>
 #include <vector>
 
 #include "ggml.h"
@@ -544,12 +546,282 @@ bool ggml_sycl_check_fusion_memory_ranges(const ggml_cgraph * cgraph, const int 
     return is_ok;
 }
 
+template <int E_FIXED>
+static void moe_weighted_sum_f32_vec4_kernel(
+        const sycl::float4 * exp_v,
+        const float * __restrict__ weights,
+        sycl::float4 *       out_v,
+        const int            D4,
+        const int            E,
+        const int            T,
+        const size_t         es1_4,
+        const size_t         es2_4,
+        const size_t         ws1,
+        const size_t         ws2,
+        const size_t         ds1_4,
+        sycl::nd_item<2>     it) {
+    const int t  = (int) it.get_global_id(0);
+    const int d4 = (int) it.get_global_id(1);
+    if (t >= T || d4 >= D4) {
+        return;
+    }
+    const sycl::float4 * ep = exp_v + (size_t) t * es2_4 + d4;
+    const float *        wp = weights + (size_t) t * ws2;
+    sycl::float4 acc(0.0f, 0.0f, 0.0f, 0.0f);
+    if constexpr (E_FIXED > 0) {
+#pragma unroll
+        for (int e = 0; e < E_FIXED; ++e) {
+            acc += ep[(size_t) e * es1_4] * wp[(size_t) e * ws1];
+        }
+    } else {
+        for (int e = 0; e < E; ++e) {
+            acc += ep[(size_t) e * es1_4] * wp[(size_t) e * ws1];
+        }
+    }
+    out_v[(size_t) t * ds1_4 + d4] = acc;
+}
+
+static void moe_weighted_sum_f32_scalar_kernel(
+        const float *    exp_d,
+        const float * __restrict__ weights,
+        float *          out_d,
+        const int        D,
+        const int        E,
+        const int        T,
+        const size_t     es1,
+        const size_t     es2,
+        const size_t     ws1,
+        const size_t     ws2,
+        const size_t     ds1,
+        sycl::nd_item<2> it) {
+    const int t = (int) it.get_global_id(0);
+    const int d = (int) it.get_global_id(1);
+    if (t >= T || d >= D) {
+        return;
+    }
+    const float * ep = exp_d + (size_t) t * es2 + d;
+    const float * wp = weights + (size_t) t * ws2;
+    float acc = 0.0f;
+    for (int e = 0; e < E; ++e) {
+        acc += ep[(size_t) e * es1] * wp[(size_t) e * ws1];
+    }
+    out_d[(size_t) t * ds1 + d] = acc;
+}
+
+static int ggml_sycl_fuse_moe_weighted_sum(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool enabled = ggml_sycl_get_env("GGML_SYCL_MOE_WSUM", 1) != 0;
+    if (!enabled) {
+        return 0;
+    }
+
+    const ggml_tensor * mul = cgraph->nodes[i];
+    if (mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32 || !mul->src[0] || !mul->src[1]) {
+        return 0;
+    }
+
+    const ggml_tensor * experts = mul->src[0];
+    const ggml_tensor * weights = mul->src[1];
+    if (experts->ne[0] == 1 && weights->ne[0] > 1) {
+        std::swap(experts, weights);
+    }
+    if (experts->type != GGML_TYPE_F32 || weights->type != GGML_TYPE_F32) {
+        return 0;
+    }
+
+    const int64_t D = experts->ne[0];
+    const int64_t E = experts->ne[1];
+    const int64_t T = experts->ne[2];
+    if (D <= 0 || E < 2 || E > 16 || T <= 0 || experts->ne[3] != 1) {
+        return 0;
+    }
+    if (weights->ne[0] != 1 || weights->ne[1] != E || weights->ne[2] != T || weights->ne[3] != 1) {
+        return 0;
+    }
+    if (mul->ne[0] != D || mul->ne[1] != E || mul->ne[2] != T || mul->ne[3] != 1) {
+        return 0;
+    }
+    if (!ggml_is_contiguous(experts) || !ggml_is_contiguous(mul)) {
+        return 0;
+    }
+    if (weights->nb[0] != sizeof(float) ||
+        (weights->nb[1] % sizeof(float)) != 0 ||
+        (weights->nb[2] % sizeof(float)) != 0) {
+        return 0;
+    }
+
+    const int n_ops = (int) (2 * E);
+    if (i + n_ops > cgraph->n_nodes) {
+        return 0;
+    }
+
+    const ggml_tensor * views[16];
+    for (int64_t k = 0; k < E; ++k) {
+        const ggml_tensor * v = cgraph->nodes[i + 1 + k];
+        if (v->op != GGML_OP_VIEW || v->view_src != mul || v->src[0] != mul || v->type != GGML_TYPE_F32) {
+            return 0;
+        }
+        if (v->ne[0] != D || v->ne[1] != T || v->ne[2] != 1 || v->ne[3] != 1) {
+            return 0;
+        }
+        if (v->nb[0] != sizeof(float) || v->nb[1] != mul->nb[2] ||
+            v->view_offs != (size_t) k * mul->nb[1]) {
+            return 0;
+        }
+        views[k] = v;
+    }
+
+    const ggml_tensor * prev = views[0];
+    for (int64_t k = 1; k < E; ++k) {
+        const ggml_tensor * a = cgraph->nodes[i + E + k];
+        if (a->op != GGML_OP_ADD || a->type != GGML_TYPE_F32) {
+            return 0;
+        }
+        if (a->ne[0] != D || a->ne[1] != T || a->ne[2] != 1 || a->ne[3] != 1) {
+            return 0;
+        }
+        const bool ok_order = (a->src[0] == prev && a->src[1] == views[k]) ||
+                              (a->src[1] == prev && a->src[0] == views[k]);
+        if (!ok_order) {
+            return 0;
+        }
+        prev = a;
+    }
+
+    const int out_idx = i + n_ops - 1;
+    ggml_tensor * dst = cgraph->nodes[out_idx];
+    if (!ggml_is_contiguous(dst) || (dst->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return 0;
+    }
+    if ((experts->nb[1] % sizeof(float)) != 0 || (experts->nb[2] % sizeof(float)) != 0 ||
+        (dst->nb[1] % sizeof(float)) != 0) {
+        return 0;
+    }
+    if (!dst->buffer || !dst->buffer->buft || !experts->buffer || !experts->buffer->buft ||
+        !weights->buffer || !weights->buffer->buft) {
+        return 0;
+    }
+
+    ggml_op ops[32];
+    ops[0] = GGML_OP_MUL;
+    for (int64_t k = 0; k < E; ++k) {
+        ops[1 + k] = GGML_OP_VIEW;
+    }
+    for (int64_t k = 1; k < E; ++k) {
+        ops[E + k] = GGML_OP_ADD;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, n_ops, ops, &out_idx, 1)) {
+        return 0;
+    }
+
+    auto ranges_overlap = [](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+        const uintptr_t a_start = (uintptr_t) a->data;
+        const uintptr_t a_end   = a_start + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+        const uintptr_t b_start = (uintptr_t) b->data;
+        const uintptr_t b_end   = b_start + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
+        return (b_start <= a_start && a_start < b_end) || (a_start <= b_start && b_start < a_end);
+    };
+
+    const bool ov_exp = ranges_overlap(dst, experts);
+    const bool ov_w   = ranges_overlap(dst, weights);
+    const bool safe_inplace = !ov_w && (!ov_exp ||
+        (T == 1 && (const char *) dst->data >= (const char *) experts->data &&
+         ((size_t) ((const char *) dst->data - (const char *) experts->data) % experts->nb[1]) == 0));
+
+    const float * exp_d = (const float *) experts->data;
+    const float * w_d   = (const float *) weights->data;
+    float *       dst_d = (float *) dst->data;
+
+    const size_t es1 = experts->nb[1] / sizeof(float);
+    const size_t es2 = experts->nb[2] / sizeof(float);
+    const size_t ws1 = weights->nb[1] / sizeof(float);
+    const size_t ws2 = weights->nb[2] / sizeof(float);
+    const size_t ds1 = dst->nb[1] / sizeof(float);
+
+    queue_ptr stream = ctx.stream();
+    ggml_sycl_set_device(ctx.device);
+
+    ggml_sycl_pool_alloc<float> tmp_alloc;
+    float * out_d   = dst_d;
+    size_t  out_ds1 = ds1;
+    if (!safe_inplace) {
+        tmp_alloc.alloc(ctx.pool(), (size_t) D * (size_t) T);
+        out_d   = tmp_alloc.get();
+        out_ds1 = (size_t) D;
+    }
+
+    const bool use_vec4 = (D % 4) == 0 && (es1 % 4) == 0 && (es2 % 4) == 0 && (out_ds1 % 4) == 0 &&
+                          ((uintptr_t) exp_d % 16) == 0 && ((uintptr_t) out_d % 16) == 0;
+
+    if (use_vec4) {
+        const int    D4    = (int) (D / 4);
+        const size_t es1_4 = es1 / 4;
+        const size_t es2_4 = es2 / 4;
+        const size_t ds1_4 = out_ds1 / 4;
+        const size_t g1    = (size_t) ((D4 + 255) / 256) * 256;
+        const sycl::nd_range<2> range(sycl::range<2>((size_t) T, g1), sycl::range<2>(1, 256));
+        const sycl::float4 * exp_v = (const sycl::float4 *) exp_d;
+        sycl::float4 *       out_v = (sycl::float4 *) out_d;
+        const int Ei = (int) E;
+        const int Ti = (int) T;
+        if (Ei == 8) {
+            stream->parallel_for(range, [=](sycl::nd_item<2> it) {
+                moe_weighted_sum_f32_vec4_kernel<8>(exp_v, w_d, out_v, D4, 8, Ti, es1_4, es2_4, ws1, ws2, ds1_4, it);
+            });
+        } else {
+            stream->parallel_for(range, [=](sycl::nd_item<2> it) {
+                moe_weighted_sum_f32_vec4_kernel<0>(exp_v, w_d, out_v, D4, Ei, Ti, es1_4, es2_4, ws1, ws2, ds1_4, it);
+            });
+        }
+    } else {
+        const size_t g1 = (size_t) ((D + 255) / 256) * 256;
+        const sycl::nd_range<2> range(sycl::range<2>((size_t) T, g1), sycl::range<2>(1, 256));
+        const int Di = (int) D;
+        const int Ei = (int) E;
+        const int Ti = (int) T;
+        stream->parallel_for(range, [=](sycl::nd_item<2> it) {
+            moe_weighted_sum_f32_scalar_kernel(exp_d, w_d, out_d, Di, Ei, Ti, es1, es2, ws1, ws2, out_ds1, it);
+        });
+    }
+
+    if (!safe_inplace) {
+        const size_t n_elem = (size_t) D * (size_t) T;
+        if ((n_elem % 4) == 0 && ((uintptr_t) out_d % 16) == 0 && ((uintptr_t) dst_d % 16) == 0) {
+            const size_t n4 = n_elem / 4;
+            const size_t g  = ((n4 + 255) / 256) * 256;
+            const sycl::float4 * src_v = (const sycl::float4 *) out_d;
+            sycl::float4 *       dst_v = (sycl::float4 *) dst_d;
+            stream->parallel_for(sycl::nd_range<1>(sycl::range<1>(g), sycl::range<1>(256)),
+                                 [=](sycl::nd_item<1> it) {
+                                     const size_t idx = it.get_global_id(0);
+                                     if (idx < n4) {
+                                         dst_v[idx] = src_v[idx];
+                                     }
+                                 });
+        } else {
+            const size_t g = ((n_elem + 255) / 256) * 256;
+            stream->parallel_for(sycl::nd_range<1>(sycl::range<1>(g), sycl::range<1>(256)),
+                                 [=](sycl::nd_item<1> it) {
+                                     const size_t idx = it.get_global_id(0);
+                                     if (idx < n_elem) {
+                                         dst_d[idx] = out_d[idx];
+                                     }
+                                 });
+        }
+    }
+
+    return n_ops - 1;
+}
+
 int ggml_sycl_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
     if (!g_ggml_sycl_enable_fusion) {
         return 0;
     }
 
     if (int n = ggml_sycl_try_fuse_inkling2(ctx, cgraph, i)) {
+        return n;
+    }
+
+    if (int n = ggml_sycl_fuse_moe_weighted_sum(ctx, cgraph, i)) {
         return n;
     }
 
