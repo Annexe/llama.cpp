@@ -1459,6 +1459,9 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
         // dev2dev_memcpy is for two devices, its Level Zero path can hang on a copy within one device
         if (src_ctx->device == dst_ctx->device) {
             SYCL_CHECK(CHECK_TRY_ERROR(stream_dst->memcpy(dst->data, src->data, size).wait()));
+            if (dst_extra != nullptr) {
+                dst_extra->optimized_feature.reorder = src_reordered;
+            }
             return true;
         }
 
