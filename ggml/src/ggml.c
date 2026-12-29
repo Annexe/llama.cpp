@@ -5583,7 +5583,10 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     }
 
     if (mask) {
-        GGML_ASSERT(mask->type == GGML_TYPE_F16);
+        const bool is_implicit_causal =
+            mask->type == GGML_TYPE_I32 &&
+            mask->ne[0] == 4 && mask->ne[1] == 1 && mask->ne[2] == 1 && mask->ne[3] == 1;
+        GGML_ASSERT(mask->type == GGML_TYPE_F16 || is_implicit_causal);
         GGML_ASSERT(ggml_is_contiguous(mask));
         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
 
@@ -5592,7 +5595,7 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     }
 
     if (max_bias > 0.0f) {
-        GGML_ASSERT(mask);
+        GGML_ASSERT(mask && mask->type == GGML_TYPE_F16);
     }
 
     // permute(0, 2, 1, 3)

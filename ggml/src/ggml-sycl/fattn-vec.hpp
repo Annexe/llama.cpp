@@ -129,7 +129,9 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
     K += nb13*sequence + nb12*(head / gqa_ratio);
     V += nb23*sequence + nb22*(head / gqa_ratio);
 
-    const sycl::half * maskh = (const sycl::half *) (mask + nb33 * (sequence % ne33) + nb31 * ic0);
+    const bool mask_causal = (ne32 == -1);
+    const sycl::half * maskh = mask_causal ? nullptr : (const sycl::half *) (mask + nb33 * (sequence % ne33) + nb31 * ic0);
+    const int32_t causal_q_pos0 = mask_causal ? ((const int32_t *) mask)[0] : -1;
 
     const float slope = get_alibi_slope(max_bias, head, n_head_log2, m0, m1);
 
@@ -274,18 +276,27 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
 
     // with kv_rows K and V stay at row 0: each row is read at its listed index, -1 marks padding
     [[maybe_unused]] const int32_t * rows = use_kv_rows ? KV_rows + int64_t(sequence) * ne11 : nullptr;
-    const int k_VKQ_max = KV_max ? KV_max[sequence * item_ct1.get_group_range(2) + item_ct1.get_group(2)] : ne11;
+    int k_VKQ_max = KV_max ? KV_max[sequence * item_ct1.get_group_range(2) + item_ct1.get_group(2)] : ne11;
+    if (mask_causal) {
+        const int ne01_i = (int) ne01.z();
+        const int q_last = (ic0 + ncols <= ne01_i) ? (ic0 + ncols) : ne01_i;
+        const int raw_max = sycl::max(0, causal_q_pos0 + q_last);
+        const int padded_max = ((raw_max + nthreads - 1) / nthreads) * nthreads;
+        k_VKQ_max = sycl::min(k_VKQ_max, padded_max);
+    }
     if constexpr (!use_kv_rows) {
         K += item_ct1.get_group(1) * nthreads * nb11;
         V += item_ct1.get_group(1) * nthreads * nb21;
     }
-    maskh += item_ct1.get_group(1) * nthreads;
+    if (maskh) {
+        maskh += item_ct1.get_group(1) * nthreads;
+    }
     for (int k_VKQ_0 = item_ct1.get_group(1) * nthreads; k_VKQ_0 < k_VKQ_max;
          k_VKQ_0 += item_ct1.get_group_range(1) * nthreads,
              // Increment pointers after each loop:
          K += use_kv_rows ? 0 : item_ct1.get_group_range(1) * nthreads * nb11,
          V += use_kv_rows ? 0 : item_ct1.get_group_range(1) * nthreads * nb21,
-         maskh += item_ct1.get_group_range(1) * nthreads) {
+         maskh = maskh ? (maskh + item_ct1.get_group_range(1) * nthreads) : nullptr) {
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]={}; // KQ in registers.
         float KQ_max_new[ncols]={};
@@ -318,7 +329,11 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
                 if (use_logit_softcap) {
                     sum = logit_softcap * sycl::tanh(sum);
                 }
-                if (mask) {
+                if (mask_causal) {
+                    if (k_VKQ_0 + i_KQ > causal_q_pos0 + ic0 + j) {
+                        sum = -INFINITY;
+                    }
+                } else if (maskh) {
                     sum += slope * sycl::vec<sycl::half, 1>(maskh[j * ne11 + i_KQ])
                                        .convert<float, sycl::rounding_mode::automatic>()[0];
                 }

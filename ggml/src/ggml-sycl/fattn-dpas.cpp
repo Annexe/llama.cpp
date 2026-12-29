@@ -104,8 +104,9 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
         return false;
     }
 
-    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->nb[0] != sizeof(sycl::half) ||
-                 mask->ne[0] < n_kv || mask->ne[1] < Q->ne[1])) {
+    if (mask && !ggml_sycl_fattn_is_implicit_causal_mask(mask) &&
+        (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->nb[0] != sizeof(sycl::half) ||
+         mask->ne[0] < n_kv || mask->ne[1] < Q->ne[1])) {
         return false;
     }
     if (sinks && (sinks->nb[0] != sizeof(float) || sinks->ne[0] < Q->ne[2])) {
@@ -230,6 +231,7 @@ struct fa_dpas_params {
     int64_t        nb11, nb12, nb13;
     int64_t        nb21, nb22, nb23;
     int64_t        nb31, nb33;
+    int            mask_causal;
 };
 
 // One work-group = one KV head x nq query tokens x one slice of the keys: S = Q K^T by s8 x s4 / s8 x s8 DPAS on the
@@ -361,10 +363,14 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int32_t * kv_len, co
                         k_max = kv_len[seq];
                     }
                 }
-                const int    k_end   = sycl::min(k_begin + p.chunk, k_max);
+                int          k_end   = sycl::min(k_begin + p.chunk, k_max);
                 const char * Kh      = p.K + seq * p.nb13 + kvh * p.nb12;
                 const char * Vh      = p.V + seq * p.nb23 + kvh * p.nb22;
-                const sycl::half * mrow = p.mask ? (const sycl::half *) (p.mask + (seq % p.ne33) * p.nb33) : nullptr;
+                const int32_t causal_q_pos0 = p.mask_causal ? ((const int32_t *) p.mask)[0] : -1;
+                if (p.mask_causal) {
+                    k_end = sycl::min(k_end, sycl::max(k_begin, causal_q_pos0 + p.ne01));
+                }
+                const sycl::half * mrow = (p.mask && !p.mask_causal) ? (const sycl::half *) (p.mask + (seq % p.ne33) * p.nb33) : nullptr;
                 [[maybe_unused]] const int32_t * rows = KR ? p.kv_rows + (int64_t) seq * p.ne11 : nullptr;
 
                 // O^T: lane = query row, element m = head dim
@@ -602,7 +608,14 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int32_t * kv_len, co
                                     const int c = c0 + r / G;
                                     if (r < R) {
                                         const bool  ok = jv && c < p.ne01;
-                                        const float mv = (ok && mrow) ? static_cast<float>(mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + j]) : 0.0f;
+                                        float mv = 0.0f;
+                                        if (ok) {
+                                            if (p.mask_causal) {
+                                                mv = (j > causal_q_pos0 + c) ? -INFINITY : 0.0f;
+                                            } else if (mrow) {
+                                                mv = static_cast<float>(mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + j]);
+                                            }
+                                        }
                                         sS[r * TK + kg * 16 + lane] = ok ? s[tt][m] + mv : -INFINITY;
                                     }
                                 }
@@ -962,13 +975,14 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     const int ne03 = Q->ne[3];
 
     fa_dpas_params p;
-    p.Q       = (const char *) Q->data;
-    p.K       = (const char *) K->data;
-    p.V       = (const char *) V->data;
-    p.mask    = mask ? (const char *) mask->data : nullptr;
-    p.sinks   = dst->src[4] ? (const float *) dst->src[4]->data : nullptr;
-    p.kv_rows = kv_rows ? (const int32_t *) kv_rows->data : nullptr;
-    p.dst     = (float *) dst->data;
+    p.Q           = (const char *) Q->data;
+    p.K           = (const char *) K->data;
+    p.V           = (const char *) V->data;
+    p.mask        = mask ? (const char *) mask->data : nullptr;
+    p.mask_causal = ggml_sycl_fattn_is_implicit_causal_mask(mask) ? 1 : 0;
+    p.sinks       = dst->src[4] ? (const float *) dst->src[4]->data : nullptr;
+    p.kv_rows     = kv_rows ? (const int32_t *) kv_rows->data : nullptr;
+    p.dst         = (float *) dst->data;
     memcpy(&p.scale, (const float *) dst->op_params + 0, sizeof(float));
     p.G    = Q->ne[2] / K->ne[2];
     p.nq   = std::max(1, std::min(ne01, 16 * NR16 / p.G));

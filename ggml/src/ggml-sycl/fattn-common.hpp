@@ -37,6 +37,11 @@ struct fattn_bias_indexed {
     }
 };
 
+static inline bool ggml_sycl_fattn_is_implicit_causal_mask(const ggml_tensor * mask) {
+    return mask != nullptr && mask->type == GGML_TYPE_I32 &&
+           mask->ne[0] == 4 && mask->ne[1] == 1 && mask->ne[2] == 1 && mask->ne[3] == 1;
+}
+
 static inline float fattn_normalize(float value, float rowsum) {
     return value == 0.0f && rowsum == 0.0f ? 0.0f : value / rowsum;
 }
@@ -970,7 +975,7 @@ void launch_fattn(
     GGML_ASSERT(K->nb[0] == ggml_element_size(K));
     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
 
-    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || ggml_sycl_fattn_is_implicit_causal_mask(mask));
     if (kv_rows) {
         GGML_ASSERT(kv_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_rows));
         GGML_ASSERT(K->ne[3] == 1 && V->ne[3] == 1);
@@ -1070,7 +1075,7 @@ void launch_fattn(
     //     multiple sequences of possibly different lengths. kv_rows lists of several slices are covered by the
     //     latter; the padding of a single list is shorter than FATTN_KQ_STRIDE, so it has nothing to skip.
     // The scan reads ncols1 mask rows per tile, including the last tile.
-    const bool scan_mask = !bias_indexed && mask && mask->ne[2] == 1 && mask->ne[1] / ncols1 >= ntiles_x &&
+    const bool scan_mask = !bias_indexed && mask && mask->type == GGML_TYPE_F16 && mask->ne[2] == 1 && mask->ne[1] / ncols1 >= ntiles_x &&
         (mask->ne[3] == Q->ne[3] || Q->ne[3] == 1) &&
         n_kv % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
     if (scan_mask) {
@@ -1194,6 +1199,7 @@ void launch_fattn(
 
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
+    const bool mask_causal = ggml_sycl_fattn_is_implicit_causal_mask(mask);
     lauch_kernel<fattn_kernel, warp_size, use_large_grf>(
         blocks_num, block_dim, main_stream, (unsigned int) nbytes_shared, (const char *) Q->data, K_data, V_data,
         mask ? ((const char *) mask->data) : nullptr, sinks ? ((const char *) sinks->data) : nullptr, KV_max.ptr,
@@ -1201,7 +1207,7 @@ void launch_fattn(
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, (sycl::float2 *)dst_tmp_meta.ptr, scale, max_bias, m0, m1,
         n_head_log2, logit_softcap, Q->ne[0], ne01, Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->ne[0],
         n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13, nb21, nb22, nb23, mask ? mask->ne[1] : 0,
-        mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0, mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0,
+        mask_causal ? -1 : (mask ? mask->ne[2] : 0), mask ? mask->ne[3] : 0, mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0,
         mask ? mask->nb[3] : 0,
         fattn_bias_indexed{
             bias_indexed ? (const float   *) bias->data : nullptr,

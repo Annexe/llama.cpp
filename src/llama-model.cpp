@@ -603,6 +603,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
         }
+        if (tensor_name == "layer_inp_dev") {
+            // Device-local DFlash target layer-input buffer: allocate only on device 0 (main GPU)
+            // so secondary TP GPUs (e.g. B580) save VRAM and skip redundant SET_ROWS copies.
+            // If draft runs on another device, ggml_backend_meta_tensor_for_dev returns nullptr
+            // and supports_embd_row() cleanly falls back to host copies.
+            return {GGML_BACKEND_SPLIT_AXIS_NONE, tensor, 0, 0};
+        }
         if (is_dsv4) {
             if (std::regex_match(tensor_name, pattern_kv_cache) ||
                     std::regex_match(tensor_name, pattern_dsv4_state)) {
@@ -1122,6 +1129,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         memset(split_state.ne, 0, sizeof(split_state.ne));
         split_state.nr[0] = 1;
         split_state.n_segments = 1;
+        if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
+            split_state.ne[0] = 1;
+        }
         if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
             GGML_ASSERT(tc.tensor_axis_0 != tensor);
             const ggml_backend_meta_split_state source_split_state = llama_meta_device_get_split_state(tc.tensor_axis_0, userdata);

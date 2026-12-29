@@ -264,6 +264,8 @@ public:
     void set_input_k_shift(ggml_tensor * dst) const;
 
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    bool can_use_implicit_causal(const llama_ubatch & ubatch, const llama_cparams & cparams, const llama_hparams & hparams,
+                                 bool is_reserve, uint32_t n_kv, int32_t * out_q_pos0 = nullptr) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
@@ -494,6 +496,8 @@ public:
 
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    bool can_use_implicit_causal(const llama_ubatch & ubatch, const llama_cparams & cparams, const llama_hparams & hparams,
+                                 int32_t * out_q_pos0 = nullptr) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;
@@ -537,4 +541,7 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    // true only for the worst-case context created by init_full() during sched_reserve()
+    bool is_reserve = false;
 };
