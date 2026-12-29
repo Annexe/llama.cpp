@@ -55,4 +55,18 @@ bool ggml_sycl_dense_gemm_esimd(const char * weights, const T * packed, float * 
 // GGML_SYCL_MMID_ESIMD: 1 (default) takes the ESIMD kernel above where it applies, 0 never does
 bool ggml_sycl_grouped_gemm_esimd_enabled();
 
+template <typename block_q_t>
+constexpr bool ggml_sycl_grouped_gemm_esimd_s8_has =
+    std::is_same_v<block_q_t, block_q4_K> ||
+    std::is_same_v<block_q_t, block_q5_K> ||
+    std::is_same_v<block_q_t, block_q8_0>;
+
+template <typename block_q_t, int NW>
+bool ggml_sycl_grouped_gemm_esimd_s8(const char * src0_dd, size_t expert_stride,
+                                     const ggml_sycl_grouped_gemm_tile * tiles,
+                                     const int8_t * packed_b, const sycl::float2 * b_meta,
+                                     float * dst, int M, int Npad, int K,
+                                     const ggml_sycl_grouped_gemm_rows & dst_rows,
+                                     bool reordered, int64_t n_tiles, dpct::queue_ptr stream);
+
 #endif // GGML_SYCL_FUSED_GEMM_ESIMD_HPP

@@ -1331,9 +1331,14 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
     return true;
 }
 
+static bool fg_mmid_int8_type_ok(ggml_type t) {
+    static const bool enabled = ggml_sycl_get_env("GGML_SYCL_MMID_INT8", 1) != 0;
+    return enabled && (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q8_0);
+}
+
 template <typename S>
 static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const void * src0_base, size_t expert_stride,
-                                   ggml_sycl_grouped_gemm_rows src1, ggml_sycl_grouped_gemm_rows dst,
+                                   ggml_sycl_grouped_gemm_rows src1, int32_t src1_prec, ggml_sycl_grouped_gemm_rows dst,
                                    const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
                                    int64_t n_tokens, int64_t M, int64_t K, ggml_sycl_pool & pool,
                                    dpct::queue_ptr stream) {
@@ -1355,8 +1360,76 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
         }
         src1.map = rows.get();
         dst.map = rows.get();
-        ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
         const ggml_sycl_grouped_gemm_tile * tile_ptr = tiles.get();
+
+        if constexpr (fg_esimd_combo<S>() && S::SG == 16) {
+            const size_t w_align = reordered ? 64 : 4;
+            if (ggml_sycl_grouped_gemm_esimd_enabled() && g_ggml_sycl_mmid_esimd != 2 &&
+                src1_prec == GGML_PREC_UNDEFINED && fg_mmid_int8_type_ok(src0_type) &&
+                M % 32 == 0 && K >= 128 && K % 32 == 0 && Npad % 32 == 0 &&
+                ((uintptr_t) src0_base % w_align) == 0 && (expert_stride % w_align) == 0) {
+                ggml_sycl_pool_alloc<int8_t> packed_b_s8(pool, (size_t) K * Npad);
+                ggml_sycl_pool_alloc<sycl::float2> b_meta_alloc(pool, (size_t) (K / 32) * Npad);
+                int8_t * packed_s8 = packed_b_s8.get();
+                sycl::float2 * b_meta = b_meta_alloc.get();
+                stream->parallel_for(sycl::range<1>((size_t) Npad * (K / 32)), [=](sycl::id<1> id) {
+                    const size_t idx = id[0];
+                    const int kb = (int) (idx / Npad);
+                    const int n = (int) (idx - (size_t) kb * Npad);
+                    const ggml_sycl_grouped_gemm_tile tile = tile_ptr[n / S::BN];
+                    const int row = tile.n0 + n % S::BN;
+                    uint32_t * packed_u32 = (uint32_t *) packed_s8;
+                    if (row < tile.n1) {
+                        const mmid_row_mapping mapping = src1.map[row];
+                        const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + 32 * kb;
+                        float x[32];
+                        float amax = 0.0f;
+#pragma unroll
+                        for (int i = 0; i < 32; ++i) {
+                            const float v = in[i];
+                            x[i] = v;
+                            amax = sycl::fmax(amax, sycl::fabs(v));
+                        }
+                        const float d_b = amax / 127.0f;
+                        const float inv_d = amax > 0.0f ? 127.0f / amax : 0.0f;
+                        int32_t sum_q = 0;
+#pragma unroll
+                        for (int p = 0; p < 8; ++p) {
+                            uint32_t w = 0;
+#pragma unroll
+                            for (int v = 0; v < 4; ++v) {
+                                int iv = (int) sycl::rint(x[4 * p + v] * inv_d);
+                                iv = iv > 127 ? 127 : (iv < -127 ? -127 : iv);
+                                sum_q += iv;
+                                w |= ((uint32_t) (uint8_t) (int8_t) iv) << (8 * v);
+                            }
+                            packed_u32[((size_t) (kb * 8 + p)) * Npad + n] = w;
+                        }
+                        b_meta[(size_t) kb * Npad + n] = sycl::float2(d_b, d_b * (float) sum_q);
+                    } else {
+#pragma unroll
+                        for (int p = 0; p < 8; ++p) {
+                            packed_u32[((size_t) (kb * 8 + p)) * Npad + n] = 0u;
+                        }
+                        b_meta[(size_t) kb * Npad + n] = sycl::float2(0.0f, 0.0f);
+                    }
+                });
+                bool s8_ok = false;
+                fg_visit_type(src0_type, reordered, [&](auto tag) {
+                    using T = decltype(tag);
+                    if constexpr (ggml_sycl_grouped_gemm_esimd_s8_has<typename T::type>) {
+                        s8_ok = ggml_sycl_grouped_gemm_esimd_s8<typename T::type, 16>(
+                            (const char *) src0_base, expert_stride, tile_ptr, packed_s8, b_meta,
+                            (float *) dst.base, (int) M, Npad, (int) K, dst, T::reordered, max_tiles, stream);
+                    }
+                });
+                if (s8_ok) {
+                    return true;
+                }
+            }
+        }
+
+        ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
         typename S::tsb * packed = packed_b.get();
         using E = typename S::EB;
         constexpr int V = S::VNNI;
@@ -1437,7 +1510,7 @@ bool ggml_sycl_grouped_dequant_gemm_device(ggml_type src0_type, bool reordered, 
     const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec), src0_type, reordered);
     bool launched = false;
     fg_visit_combo(combo, [&](auto s) {
-        launched = fg_grouped_device_run<decltype(s)>(src0_type, reordered, src0_base, expert_stride, src1, dst,
+        launched = fg_grouped_device_run<decltype(s)>(src0_type, reordered, src0_base, expert_stride, src1, src1_prec, dst,
             ids_dev, ids_token_stride, n_as, n_ids, n_tokens, M, K, pool, stream);
     });
     return launched;
