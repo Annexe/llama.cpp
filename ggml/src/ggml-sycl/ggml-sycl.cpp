@@ -1334,6 +1334,52 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+// Copy n_copies rows in one call. -sm tensor reads split KV caches (e.g. --ctx-checkpoints) this way;
+// the generic fallback does one synchronous get_tensor per row.
+static void ggml_backend_sycl_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const ggml_tensor * tensor,
+                                                   void * data, size_t offset, size_t size,
+                                                   size_t n_copies, size_t stride_tensor,
+                                                   size_t stride_data) try {
+    ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
+    char * dst = (char *) data;
+    ggml_sycl_set_device(ctx->device);
+
+    const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
+    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(base->extra);
+    if ((extra != nullptr && extra->optimized_feature.reorder) ||
+        n_copies <= 1 || size == 0 || stride_tensor != size ||
+        size > ctx->staging_slot_size || !ggml_sycl_buffer_init_staging(ctx)) {
+        for (size_t i = 0; i < n_copies; ++i) {
+            ggml_backend_sycl_buffer_get_tensor(buffer, tensor, dst + i * stride_data, offset + i * stride_tensor, size);
+        }
+        return;
+    }
+
+    // src rows are contiguous on device: pull as many rows as fit per pinned staging slot in one memcpy
+    queue_ptr    stream        = ctx->stream;
+    const char * src           = (const char *) tensor->data + offset;
+    const size_t rows_per_slot = ctx->staging_slot_size / size;
+    for (size_t i0 = 0; i0 < n_copies; i0 += rows_per_slot) {
+        const size_t n    = std::min(rows_per_slot, n_copies - i0);
+        const int    slot = ctx->staging.next;
+        ctx->staging.next = (ctx->staging.next + 1) % (int) ctx->staging.submitted.size();
+        if (ctx->staging.submitted[slot]) {
+            ctx->staging.events[slot].wait_and_throw();
+            ctx->staging.submitted[slot] = false;
+        }
+        char * stage = (char *) ctx->staging.data + slot * ctx->staging_slot_size;
+        stream->memcpy(stage, src + i0 * size, n * size).wait_and_throw();
+        for (size_t i = 0; i < n; ++i) {
+            memcpy(dst + (i0 + i) * stride_data, stage + i * size, size);
+        }
+    }
+}
+catch (sycl::exception const &exc) {
+  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
+            << ", line:" << __LINE__ << std::endl;
+  std::exit(1);
+}
+
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
 static bool ggml_sycl_is_l0_discrete_gpu(int device) {
     return ggml_sycl_info().devices[device].l0_discrete_gpu;
@@ -1546,7 +1592,7 @@ static const ggml_backend_buffer_i ggml_backend_sycl_buffer_interface = {
     /* .set_tensor      = */ ggml_backend_sycl_buffer_set_tensor,
     /* .get_tensor      = */ ggml_backend_sycl_buffer_get_tensor,
     /* .set_tensor_2d   = */ ggml_backend_sycl_buffer_set_tensor_2d,
-    /* .get_tensor_2d   = */ NULL,
+    /* .get_tensor_2d   = */ ggml_backend_sycl_buffer_get_tensor_2d,
     /* .cpy_tensor      = */ ggml_backend_sycl_buffer_cpy_tensor,
     /* .clear           = */ ggml_backend_sycl_buffer_clear,
     // no reset: only compute buffers are reset and they hold no tensor extras.
