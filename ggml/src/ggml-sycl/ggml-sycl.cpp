@@ -39,6 +39,10 @@
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
 #include <level_zero/ze_api.h>
 #include <level_zero/zes_api.h>
+#if !defined(_WIN32) && !defined(_WIN64)
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
+#define GGML_SYCL_HAS_L0_P2P
+#endif
 #endif
 #if defined(GGML_SYCL_GRAPH) && SYCL_EXT_ONEAPI_ASYNC_MEMORY_ALLOC
 #    include <sycl/ext/oneapi/experimental/async_alloc/async_alloc.hpp>
@@ -107,6 +111,9 @@ int g_ggml_sycl_dev_debug = 0;
 int g_ggml_sycl_fa_tile_debug = 0;
 int g_ggml_sycl_enable_optimize = 1;
 int g_ggml_sycl_enable_commu_fast = 0;
+#ifdef GGML_SYCL_HAS_L0_P2P
+static int g_ggml_sycl_enable_commu_p2p = 0;
+#endif
 int g_ggml_sycl_enable_graph = 0;
 int g_ggml_sycl_enable_dnn = 1;
 int g_ggml_sycl_dnn_deterministic = 0;
@@ -457,6 +464,9 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_fa_tile_debug = ggml_sycl_get_env("GGML_SYCL_FA_TILE_DEBUG", 0);
         g_ggml_sycl_enable_optimize = ggml_sycl_get_env("GGML_SYCL_ENABLE_OPT", 1);
         g_ggml_sycl_enable_commu_fast = ggml_sycl_get_env("GGML_SYCL_ENABLE_COMMU_FAST", 0);
+#ifdef GGML_SYCL_HAS_L0_P2P
+        g_ggml_sycl_enable_commu_p2p = ggml_sycl_get_env("GGML_SYCL_ENABLE_COMMU_P2P", 0);
+#endif
         g_ggml_sycl_enable_graph = ggml_sycl_get_env("GGML_SYCL_ENABLE_GRAPH", 0);
         g_ggml_sycl_enable_dnn = ggml_sycl_get_env("GGML_SYCL_ENABLE_DNN", 1);
         g_ggml_sycl_dnn_deterministic = ggml_sycl_get_env("GGML_SYCL_DNN_DETERMINISTIC", 0);
@@ -648,6 +658,11 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE: %d\n", g_ggml_sycl_memtrace);
         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE_STEP: %d\n", g_ggml_sycl_memtrace_step);
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_COMMU_FAST: %d\n", g_ggml_sycl_enable_commu_fast);
+#ifdef GGML_SYCL_HAS_L0_P2P
+        GGML_LOG_INFO("  GGML_SYCL_ENABLE_COMMU_P2P: %d\n", g_ggml_sycl_enable_commu_p2p);
+#else
+        GGML_LOG_INFO("  GGML_SYCL_ENABLE_COMMU_P2P: disabled by compile flag\n");
+#endif
 #ifdef SYCL_FLASH_ATTN
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_FLASH_ATTN: %d\n", g_ggml_sycl_enable_flash_attention);
 #else
@@ -8740,6 +8755,50 @@ struct ggml_backend_sycl_comm_context {
                                    size_t nbytes);
     exchange_fn_t comm_exchange = nullptr; // Moves same context check out of hot path; tests only once
 
+#ifdef GGML_SYCL_HAS_L0_P2P
+    static constexpr int L0_P2P_BUF_SLOTS = 2;
+    static constexpr int L0_P2P_EV_RING   = 256;
+
+    uint64_t                 l0_step        = 0;
+    ze_context_handle_t      l0_zctx        = nullptr;
+    ze_command_list_handle_t l0_copy_imm[2] = { nullptr, nullptr };
+    ze_event_pool_handle_t   l0_ev_pool     = nullptr;
+    ze_event_handle_t        l0_copy_ev[2][L0_P2P_EV_RING] = {};
+    void *                   l0_flush_buf[2] = { nullptr, nullptr };
+    sycl::event              sycl_copy_ev[2][L0_P2P_EV_RING];
+    sycl::event              sycl_prod_ev[2][L0_P2P_EV_RING];
+    sycl::event              sycl_cons_ev[2][L0_P2P_EV_RING];
+    bool                     l0_p2p_ready   = false;
+
+    void free_l0() {
+        for (int i = 0; i < 2; ++i) {
+            if (l0_copy_imm[i]) {
+                zeCommandListHostSynchronize(l0_copy_imm[i], UINT64_MAX);
+            }
+        }
+        // Release SYCL wrappers before destroying the underlying Level Zero events.
+        for (int i = 0; i < 2; ++i) {
+            for (int e = 0; e < L0_P2P_EV_RING; ++e) {
+                sycl_copy_ev[i][e] = sycl::event{};
+                sycl_prod_ev[i][e] = sycl::event{};
+                sycl_cons_ev[i][e] = sycl::event{};
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            for (int e = 0; e < L0_P2P_EV_RING; ++e) {
+                if (l0_copy_ev[i][e]) { zeEventDestroy(l0_copy_ev[i][e]); l0_copy_ev[i][e] = nullptr; }
+            }
+        }
+        if (l0_ev_pool) { zeEventPoolDestroy(l0_ev_pool); l0_ev_pool = nullptr; }
+        for (int i = 0; i < 2; ++i) {
+            if (l0_copy_imm[i])             { zeCommandListDestroy(l0_copy_imm[i]); l0_copy_imm[i] = nullptr; }
+            if (l0_flush_buf[i] && l0_zctx) { zeMemFree(l0_zctx, l0_flush_buf[i]);  l0_flush_buf[i] = nullptr; }
+        }
+        l0_zctx      = nullptr;
+        l0_p2p_ready = false;
+    }
+#endif
+
     void free_host() {
         for (int i = 0; i < 2; ++i) {
             const sycl::context sctx = ((ggml_backend_sycl_context *) backends[i]->context)->stream()->get_context();
@@ -8784,6 +8843,63 @@ static void ggml_sycl_comm_exchange_fast(ggml_backend_sycl_comm_context * comm, 
     e_h2d_0.wait();
     e_h2d_1.wait();
 }
+
+#ifdef GGML_SYCL_HAS_L0_P2P
+// Device-side P2P PUSH over dedicated Level Zero COPY_ONLY immediate command lists.
+// A 4-byte non-posted readback from dst_peer's tail into local l0_flush_buf precedes the
+// completion event so posted PCIe writes cannot trail behind the signal across asymmetric links.
+// Ring slot reuse waits on sycl_cons_ev after L0_P2P_EV_RING steps before resetting the event.
+static void ggml_sycl_comm_exchange_l0_p2p(
+        ggml_backend_sycl_comm_context * comm, queue_ptr q0, queue_ptr q1,
+        void * dst0, const void * src1, void * dst1, const void * src0,
+        size_t nbytes,
+        const sycl::event * prod0_opt, const sycl::event * prod1_opt,
+        uint32_t ev_idx,
+        sycl::event wait0[2], sycl::event wait1[2]) {
+    const sycl::context sctx = q0->get_context();
+
+    if (comm->l0_step >= (uint64_t) ggml_backend_sycl_comm_context::L0_P2P_EV_RING) {
+        comm->sycl_cons_ev[0][ev_idx].wait();
+        comm->sycl_cons_ev[1][ev_idx].wait();
+        comm->sycl_copy_ev[0][ev_idx] = sycl::event{};
+        comm->sycl_copy_ev[1][ev_idx] = sycl::event{};
+        const ze_result_t rr0 = zeEventHostReset(comm->l0_copy_ev[0][ev_idx]);
+        const ze_result_t rr1 = zeEventHostReset(comm->l0_copy_ev[1][ev_idx]);
+        if (rr0 != ZE_RESULT_SUCCESS || rr1 != ZE_RESULT_SUCCESS) {
+            GGML_ABORT("[SYCL] comm_exchange: zeEventHostReset failed (0x%x, 0x%x)", (unsigned) rr0, (unsigned) rr1);
+        }
+        comm->sycl_copy_ev[0][ev_idx] = sycl::make_event<sycl::backend::ext_oneapi_level_zero>(
+            { comm->l0_copy_ev[0][ev_idx], sycl::ext::oneapi::level_zero::ownership::keep }, sctx);
+        comm->sycl_copy_ev[1][ev_idx] = sycl::make_event<sycl::backend::ext_oneapi_level_zero>(
+            { comm->l0_copy_ev[1][ev_idx], sycl::ext::oneapi::level_zero::ownership::keep }, sctx);
+    }
+
+    const size_t flush_bytes = std::min<size_t>(nbytes, (size_t) 4);
+
+    comm->sycl_prod_ev[0][ev_idx] = prod0_opt ? *prod0_opt : q0->ext_oneapi_submit_barrier();
+    comm->sycl_prod_ev[1][ev_idx] = prod1_opt ? *prod1_opt : q1->ext_oneapi_submit_barrier();
+    ze_event_handle_t ze_p0 = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(comm->sycl_prod_ev[0][ev_idx]);
+    ze_event_handle_t ze_p1 = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(comm->sycl_prod_ev[1][ev_idx]);
+
+    const ze_result_t r0 = zeCommandListAppendMemoryCopy(comm->l0_copy_imm[0], dst1, src0, nbytes, nullptr, 1, &ze_p0);
+    const ze_result_t r1 = zeCommandListAppendMemoryCopy(comm->l0_copy_imm[0], comm->l0_flush_buf[0],
+                                                         (const uint8_t *) dst1 + nbytes - flush_bytes, flush_bytes,
+                                                         comm->l0_copy_ev[0][ev_idx], 0, nullptr);
+    const ze_result_t r2 = zeCommandListAppendMemoryCopy(comm->l0_copy_imm[1], dst0, src1, nbytes, nullptr, 1, &ze_p1);
+    const ze_result_t r3 = zeCommandListAppendMemoryCopy(comm->l0_copy_imm[1], comm->l0_flush_buf[1],
+                                                         (const uint8_t *) dst0 + nbytes - flush_bytes, flush_bytes,
+                                                         comm->l0_copy_ev[1][ev_idx], 0, nullptr);
+    if (r0 != ZE_RESULT_SUCCESS || r1 != ZE_RESULT_SUCCESS || r2 != ZE_RESULT_SUCCESS || r3 != ZE_RESULT_SUCCESS) {
+        GGML_ABORT("[SYCL] comm_exchange: zeCommandListAppendMemoryCopy failed (0x%x, 0x%x, 0x%x, 0x%x)",
+                   (unsigned) r0, (unsigned) r1, (unsigned) r2, (unsigned) r3);
+    }
+
+    wait0[0] = comm->sycl_copy_ev[0][ev_idx];
+    wait0[1] = comm->sycl_copy_ev[1][ev_idx];
+    wait1[0] = comm->sycl_copy_ev[1][ev_idx];
+    wait1[1] = comm->sycl_copy_ev[0][ev_idx];
+}
+#endif
 
 // dst0 <- src1 and dst1 <- src0 through pinned host memory, with a single host wait
 static void ggml_sycl_comm_exchange(ggml_backend_sycl_comm_context * comm, queue_ptr q0, queue_ptr q1,
@@ -8834,10 +8950,112 @@ void * ggml_backend_sycl_comm_init(ggml_backend_t * backends, size_t n_backends)
 #if defined(_WIN32) || defined(_WIN64) // Not supported on Windows
     ctx->comm_exchange = ggml_sycl_comm_exchange;
 #else
-    // SYCL_ENABLE_DEFAULT_CONTEXTS=1 sets comm_exchange_fast on Linux - PR #30956
-    ctx->comm_exchange = (g_ggml_sycl_enable_commu_fast && sctx0->stream()->get_context() == sctx1->stream()->get_context())
-                       ? ggml_sycl_comm_exchange_fast
-                       : ggml_sycl_comm_exchange;
+    const bool same_ctx = (sctx0->stream()->get_context() == sctx1->stream()->get_context());
+#ifdef GGML_SYCL_HAS_L0_P2P
+    if (g_ggml_sycl_enable_commu_p2p) {
+        const bool both_l0 = (sctx0->stream()->get_backend() == sycl::backend::ext_oneapi_level_zero &&
+                              sctx1->stream()->get_backend() == sycl::backend::ext_oneapi_level_zero);
+        if (!both_l0) {
+            GGML_LOG_WARN("[SYCL] comm_exchange: GGML_SYCL_ENABLE_COMMU_P2P=1 requires the Level Zero backend; falling back\n");
+        } else if (!same_ctx) {
+            GGML_LOG_WARN("[SYCL] comm_exchange: GGML_SYCL_ENABLE_COMMU_P2P=1 requires SYCL_ENABLE_DEFAULT_CONTEXTS=1; falling back\n");
+        } else if (g_ggml_sycl_enable_vmm) {
+            GGML_LOG_WARN("[SYCL] comm_exchange: GGML_SYCL_ENABLE_COMMU_P2P=1 requires GGML_SYCL_ENABLE_VMM=0 (Level Zero peer DMA hangs on VMM allocations); falling back\n");
+        } else {
+            auto d0 = sctx0->stream()->get_device();
+            auto d1 = sctx1->stream()->get_device();
+            const sycl::context sctx = sctx0->stream()->get_context();
+            ze_device_handle_t zd[2] = {
+                sycl::get_native<sycl::backend::ext_oneapi_level_zero>(d0),
+                sycl::get_native<sycl::backend::ext_oneapi_level_zero>(d1),
+            };
+            ze_context_handle_t zctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(sctx);
+            ze_bool_t can01 = 0, can10 = 0;
+            if (zeDeviceCanAccessPeer(zd[0], zd[1], &can01) == ZE_RESULT_SUCCESS &&
+                zeDeviceCanAccessPeer(zd[1], zd[0], &can10) == ZE_RESULT_SUCCESS &&
+                can01 && can10) {
+                uint32_t chosen_ord[2] = { 0, 0 };
+                for (int i = 0; i < 2; ++i) {
+                    uint32_t ng = 0;
+                    zeDeviceGetCommandQueueGroupProperties(zd[i], &ng, nullptr);
+                    std::vector<ze_command_queue_group_properties_t> gp(ng);
+                    for (uint32_t g = 0; g < ng; ++g) {
+                        gp[g] = { ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES, nullptr, 0, 0, 0 };
+                    }
+                    zeDeviceGetCommandQueueGroupProperties(zd[i], &ng, gp.data());
+                    for (uint32_t g = 0; g < ng; ++g) {
+                        if ((gp[g].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) &&
+                            !(gp[g].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE)) {
+                            chosen_ord[i] = g;
+                            break;
+                        }
+                    }
+                }
+                ctx->l0_zctx = zctx;
+                bool ok = true;
+                for (int i = 0; i < 2 && ok; ++i) {
+                    ze_command_queue_desc_t qd = {
+                        ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC, nullptr,
+                        chosen_ord[i], 0,
+                        ZE_COMMAND_QUEUE_FLAG_IN_ORDER,
+                        ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS,
+                        ZE_COMMAND_QUEUE_PRIORITY_NORMAL
+                    };
+                    ze_device_mem_alloc_desc_t fd = {
+                        ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0
+                    };
+                    if (zeCommandListCreateImmediate(zctx, zd[i], &qd, &ctx->l0_copy_imm[i]) != ZE_RESULT_SUCCESS ||
+                        zeMemAllocDevice(zctx, &fd, 64, 64, zd[i], &ctx->l0_flush_buf[i]) != ZE_RESULT_SUCCESS) {
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    ze_event_pool_desc_t epd = {
+                        ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, nullptr,
+                        ZE_EVENT_POOL_FLAG_HOST_VISIBLE,
+                        2 * ggml_backend_sycl_comm_context::L0_P2P_EV_RING
+                    };
+                    if (zeEventPoolCreate(zctx, &epd, 0, nullptr, &ctx->l0_ev_pool) != ZE_RESULT_SUCCESS) {
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    for (int i = 0; i < 2 && ok; ++i) {
+                        for (int e = 0; e < ggml_backend_sycl_comm_context::L0_P2P_EV_RING; ++e) {
+                            ze_event_desc_t ed = {
+                                ZE_STRUCTURE_TYPE_EVENT_DESC, nullptr,
+                                (uint32_t) (i * ggml_backend_sycl_comm_context::L0_P2P_EV_RING + e),
+                                ZE_EVENT_SCOPE_FLAG_HOST,
+                                ZE_EVENT_SCOPE_FLAG_HOST
+                            };
+                            if (zeEventCreate(ctx->l0_ev_pool, &ed, &ctx->l0_copy_ev[i][e]) != ZE_RESULT_SUCCESS) {
+                                ok = false;
+                                break;
+                            }
+                            ctx->sycl_copy_ev[i][e] = sycl::make_event<sycl::backend::ext_oneapi_level_zero>(
+                                { ctx->l0_copy_ev[i][e], sycl::ext::oneapi::level_zero::ownership::keep }, sctx);
+                        }
+                    }
+                }
+                if (ok) {
+                    ctx->l0_p2p_ready = true;
+                    GGML_LOG_INFO("[SYCL] comm_exchange: device-side L0 P2P PUSH enabled (ord=%u,%u)\n",
+                                  chosen_ord[0], chosen_ord[1]);
+                } else {
+                    ctx->free_l0();
+                }
+            } else {
+                GGML_LOG_WARN("[SYCL] comm_exchange: GGML_SYCL_ENABLE_COMMU_P2P=1 requires mutual peer access; falling back\n");
+            }
+        }
+    }
+#endif
+    if (g_ggml_sycl_enable_commu_fast && same_ctx) {
+        // SYCL_ENABLE_DEFAULT_CONTEXTS=1 sets comm_exchange_fast on Linux - PR #30956
+        ctx->comm_exchange = ggml_sycl_comm_exchange_fast;
+    } else {
+        ctx->comm_exchange = ggml_sycl_comm_exchange;
+    }
 #endif
     return ctx;
 }
@@ -8858,6 +9076,9 @@ void ggml_backend_sycl_comm_free(void * comm_ctx_v) {
         try {
             sctx0->stream()->wait();
             sctx1->stream()->wait();
+#ifdef GGML_SYCL_HAS_L0_P2P
+            comm_ctx->free_l0();
+#endif
             comm_ctx->free_host();
         } catch (...) { /* best effort during shutdown */ }
     }
@@ -8921,12 +9142,37 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
 
     // Grow per-device byte buffers if needed (4 * nelem bytes each).
     if (comm_ctx->buf_nelem < nelem) {
-        comm_ctx->buf0->realloc(nelem * 4);
-        comm_ctx->buf1->realloc(nelem * 4);
+#ifdef GGML_SYCL_HAS_L0_P2P
+        if (comm_ctx->l0_p2p_ready) {
+            // Double-buffered so step k's copy cannot overwrite step k-1's consumer input.
+            q0->wait();
+            q1->wait();
+            zeCommandListHostSynchronize(comm_ctx->l0_copy_imm[0], UINT64_MAX);
+            zeCommandListHostSynchronize(comm_ctx->l0_copy_imm[1], UINT64_MAX);
+            comm_ctx->buf0->realloc((size_t) nelem * 4 * ggml_backend_sycl_comm_context::L0_P2P_BUF_SLOTS);
+            comm_ctx->buf1->realloc((size_t) nelem * 4 * ggml_backend_sycl_comm_context::L0_P2P_BUF_SLOTS);
+        } else
+#endif
+        {
+            comm_ctx->buf0->realloc(nelem * 4);
+            comm_ctx->buf1->realloc(nelem * 4);
+        }
         comm_ctx->buf_nelem = nelem;
     }
+#ifdef GGML_SYCL_HAS_L0_P2P
+    const bool     use_l0_p2p = comm_ctx->l0_p2p_ready;
+    const size_t   slot_off   = use_l0_p2p
+        ? (size_t) (comm_ctx->l0_step % ggml_backend_sycl_comm_context::L0_P2P_BUF_SLOTS) * (size_t) comm_ctx->buf_nelem * 4
+        : 0;
+    const uint32_t ev_idx     = use_l0_p2p
+        ? (uint32_t) (comm_ctx->l0_step % ggml_backend_sycl_comm_context::L0_P2P_EV_RING)
+        : 0;
+    uint8_t * buf0 = comm_ctx->buf0->get() + slot_off;
+    uint8_t * buf1 = comm_ctx->buf1->get() + slot_off;
+#else
     uint8_t * buf0 = comm_ctx->buf0->get();
     uint8_t * buf1 = comm_ctx->buf1->get();
+#endif
 
     // F16 native path: direct 2-byte cross-device copy + add, skipping the
     // F32 round-trip the meta-backend fallback would force. The devices are in separate SYCL
@@ -8937,6 +9183,27 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
         sycl::half * f16_tmp0 = (sycl::half *) buf0;
         sycl::half * f16_tmp1 = (sycl::half *) buf1;
 
+#ifdef GGML_SYCL_HAS_L0_P2P
+        if (use_l0_p2p) {
+            sycl::event wait0[2], wait1[2];
+            ggml_sycl_comm_exchange_l0_p2p(comm_ctx, q0, q1, f16_tmp0, tensors[1]->data, f16_tmp1, tensors[0]->data,
+                                           nbytes, nullptr, nullptr, ev_idx, wait0, wait1);
+            comm_ctx->sycl_cons_ev[0][ev_idx] = q0->submit([&](sycl::handler & h) {
+                h.depends_on({ wait0[0], wait0[1] });
+                h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
+                    f16_out0[i] = (sycl::half) ((float) f16_out0[i] + (float) f16_tmp0[i]);
+                });
+            });
+            comm_ctx->sycl_cons_ev[1][ev_idx] = q1->submit([&](sycl::handler & h) {
+                h.depends_on({ wait1[0], wait1[1] });
+                h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
+                    f16_out1[i] = (sycl::half) ((float) f16_out1[i] + (float) f16_tmp1[i]);
+                });
+            });
+            comm_ctx->l0_step++;
+            return true;
+        }
+#endif
         comm_ctx->comm_exchange(comm_ctx, q0, q1, f16_tmp0, tensors[1]->data, f16_tmp1, tensors[0]->data, nbytes);
 
         q0->submit([&](sycl::handler & h) {
@@ -8966,6 +9233,27 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
         float * tmp0 = (float *) buf0;
         float * tmp1 = (float *) buf1;
 
+#ifdef GGML_SYCL_HAS_L0_P2P
+        if (use_l0_p2p) {
+            sycl::event wait0[2], wait1[2];
+            ggml_sycl_comm_exchange_l0_p2p(comm_ctx, q0, q1, tmp0, tensors[1]->data, tmp1, tensors[0]->data,
+                                           nbytes, nullptr, nullptr, ev_idx, wait0, wait1);
+            comm_ctx->sycl_cons_ev[0][ev_idx] = q0->submit([&](sycl::handler & h) {
+                h.depends_on({ wait0[0], wait0[1] });
+                h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
+                    out0[i] += tmp0[i];
+                });
+            });
+            comm_ctx->sycl_cons_ev[1][ev_idx] = q1->submit([&](sycl::handler & h) {
+                h.depends_on({ wait1[0], wait1[1] });
+                h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
+                    out1[i] += tmp1[i];
+                });
+            });
+            comm_ctx->l0_step++;
+            return true;
+        }
+#endif
         // separate SYCL contexts: a raw peer-USM q->memcpy is a silent no-op, so stage through host memory
         comm_ctx->comm_exchange(comm_ctx, q0, q1, tmp0, tensors[1]->data, tmp1, tensors[0]->data, nbytes);
 
@@ -8991,16 +9279,39 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
     uint16_t * inbox1  = outbox1 + nelem;
 
     // Phase A: compress each device's local partial in parallel.
-    q0->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
+    sycl::event e_comp0 = q0->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
         outbox0[i] = (uint16_t) (sycl::bit_cast<uint32_t>(out0[i]) >> 16);
     });
 
-    q1->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
+    sycl::event e_comp1 = q1->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
         outbox1[i] = (uint16_t) (sycl::bit_cast<uint32_t>(out1[i]) >> 16);
     });
 
     // Phase B: exchange the compressed bytes (in-order queues keep this after the compress kernels).
     const size_t bf16_bytes = nelem * sizeof(uint16_t);
+#ifdef GGML_SYCL_HAS_L0_P2P
+    if (use_l0_p2p) {
+        sycl::event wait0[2], wait1[2];
+        ggml_sycl_comm_exchange_l0_p2p(comm_ctx, q0, q1, inbox0, outbox1, inbox1, outbox0,
+                                       bf16_bytes, &e_comp0, &e_comp1, ev_idx, wait0, wait1);
+        comm_ctx->sycl_cons_ev[0][ev_idx] = q0->submit([&](sycl::handler & h) {
+            h.depends_on({ wait0[0], wait0[1] });
+            h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
+                out0[i] += sycl::bit_cast<float>(((uint32_t) inbox0[i]) << 16);
+            });
+        });
+        comm_ctx->sycl_cons_ev[1][ev_idx] = q1->submit([&](sycl::handler & h) {
+            h.depends_on({ wait1[0], wait1[1] });
+            h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
+                out1[i] += sycl::bit_cast<float>(((uint32_t) inbox1[i]) << 16);
+            });
+        });
+        comm_ctx->l0_step++;
+        return true;
+    }
+#endif
+    GGML_UNUSED(e_comp0);
+    GGML_UNUSED(e_comp1);
     comm_ctx->comm_exchange(comm_ctx, q0, q1, inbox0, outbox1, inbox1, outbox0, bf16_bytes);
 
     // Phase C: decompress + add into local FP32 partial.
