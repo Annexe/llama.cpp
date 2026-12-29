@@ -1343,6 +1343,53 @@ void ggml_sycl_swiglu(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     ggml_sycl_op_swiglu(ctx, dst);
 }
 
+void ggml_sycl_swiglu_to_f16(ggml_backend_sycl_context & ctx, const ggml_tensor * glu, sycl::half * dst_f16) {
+    scope_op_debug_print scope_dbg_print(__func__, glu, /*num_src=*/2);
+    const ggml_tensor * src0 = glu->src[0];
+    const ggml_tensor * src1 = glu->src[1];
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && glu->type == GGML_TYPE_F32);
+    GGML_ASSERT(!src1 || src1->type == GGML_TYPE_F32);
+
+    const uint64_t k       = (uint64_t) ggml_nelements(glu);
+    const uint64_t n       = (uint64_t) (src1 ? src0->ne[0] : src0->ne[0] / 2);
+    const uint64_t o0      = (uint64_t) (src0->nb[1] / sizeof(float));
+    const uint64_t o1      = (uint64_t) ((src1 ? src1->nb[1] : src0->nb[1]) / sizeof(float));
+    const int32_t  swapped = ((const int32_t *) glu->op_params)[1];
+
+    const float * x_ptr = (const float *) src0->data;
+    const float * g_ptr = (const float *) (src1 ? src1->data : src0->data);
+    if (!src1) {
+        x_ptr += swapped ? n : 0;
+        g_ptr += swapped ? 0 : n;
+    }
+
+    dpct::queue_ptr main_stream = ctx.stream();
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    const uint32_t num_blocks = (uint32_t) ceil_div(k, (uint64_t) SYCL_GLU_BLOCK_SIZE);
+    const sycl::nd_range<1> launch_range(num_blocks * sycl::range<1>(SYCL_GLU_BLOCK_SIZE),
+                                         sycl::range<1>(SYCL_GLU_BLOCK_SIZE));
+
+    if (o0 == n && o1 == n) {
+        main_stream->parallel_for(launch_range,
+            [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                SYCL_GLOBAL_ID_LOOP(k, item_ct1) {
+                    dst_f16[i] = sycl::half(op_silu(x_ptr[i]) * g_ptr[i]);
+                }
+            });
+    } else {
+        const sycl::uint3 n_fd = init_fastdiv_values((uint32_t) n);
+        main_stream->parallel_for(launch_range,
+            [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                SYCL_GLOBAL_ID_LOOP(k, item_ct1) {
+                    const sycl::uint2 rc = fast_div_modulo((uint32_t) i, n_fd);
+                    const int64_t j0 = rc.x() * o0 + rc.y();
+                    const int64_t j1 = o0 == o1 ? j0 : rc.x() * o1 + rc.y();
+                    dst_f16[i] = sycl::half(op_silu(x_ptr[j0]) * g_ptr[j1]);
+                }
+            });
+    }
+}
+
 void ggml_sycl_swiglu_oai(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
     ggml_sycl_op_swiglu_oai(ctx, dst);
