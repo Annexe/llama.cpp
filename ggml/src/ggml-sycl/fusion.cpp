@@ -125,6 +125,43 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
         return ggml_sycl_should_fuse_mul_mat_glu(gate, up, glu);
     }
 
+    // Double-norm sandwich (post-norm -> residual add -> next pre-norm), e.g. Muse Glimmer 1.5 / Gemma 3/4.
+    // The residual sum (node_idx + 2) and second mul (node_idx + 4) remain materialized.
+    if (ops.size() == 5 &&
+        ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL &&
+        ops.begin()[2] == GGML_OP_ADD &&
+        ops.begin()[3] == GGML_OP_RMS_NORM && ops.begin()[4] == GGML_OP_MUL) {
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2, node_idx + 4 })) {
+            return false;
+        }
+        const ggml_tensor * rms1 = cgraph->nodes[node_idx];
+        const ggml_tensor * mul1 = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * add  = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * rms2 = cgraph->nodes[node_idx + 3];
+        const ggml_tensor * mul2 = cgraph->nodes[node_idx + 4];
+        if (rms2->src[0] != add) {
+            return false;
+        }
+        const ggml_tensor * w1  = mul1->src[0] == rms1 ? mul1->src[1] : mul1->src[0];
+        const ggml_tensor * w2  = mul2->src[0] == rms2 ? mul2->src[1] : mul2->src[0];
+        const ggml_tensor * res = add->src[0] == mul1 ? add->src[1] : add->src[0];
+        const ggml_tensor * x   = rms1->src[0];
+        for (const ggml_tensor * t : { x, rms1, mul1, w1, res, add, rms2, mul2, w2 }) {
+            if (t->type != GGML_TYPE_F32) {
+                return false;
+            }
+        }
+        if (!ggml_are_same_shape(rms1->src[0], res) || !ggml_are_same_shape(res, add) ||
+            !ggml_are_same_shape(add, mul2)) {
+            return false;
+        }
+        if (w1->ne[0] != add->ne[0] || w2->ne[0] != add->ne[0] ||
+            ggml_nrows(w1) != 1 || ggml_nrows(w2) != 1) {
+            return false;
+        }
+        return true;
+    }
+
     // the residual sum stays materialised (a later residual add reads it), so ggml_can_fuse cannot
     // express this either: the add and the mul are the subgraph's outputs
     if (ops.size() == 3 && ops.begin()[0] == GGML_OP_ADD && ops.begin()[1] == GGML_OP_RMS_NORM &&

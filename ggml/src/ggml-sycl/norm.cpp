@@ -1100,6 +1100,158 @@ bool ggml_sycl_op_add_rms_norm_fused(ggml_backend_sycl_context & ctx,
     return true;
 }
 
+// RMS_NORM(x, eps1) -> MUL(w1) -> ADD(residual) -> RMS_NORM(eps2) -> MUL(w2) in one launch.
+// Keeps the post-norm sum in registers so the second norm avoids re-reading it from HBM.
+static void rms_norm_add_rms_norm_f32(const float *            x,
+                                      const float *            w1,
+                                      const float *            res,
+                                      float *                  sum,
+                                      const float *            w2,
+                                      float *                  dst,
+                                      const int                ncols,
+                                      const float              eps1,
+                                      const float              eps2,
+                                      const sycl::nd_item<3> & item_ct1,
+                                      float *                  s_sum,
+                                      const int                block_size) {
+    const int    row = item_ct1.get_group(2);
+    const size_t off = (size_t) row * ncols;
+    const int    tid = item_ct1.get_local_id(2);
+    const int    n4  = ncols / 4;
+    const int    nwarps = block_size / WARP_SIZE;
+
+    const sycl::float4 * x4  = reinterpret_cast<const sycl::float4 *>(x + off);
+    const sycl::float4 * r4  = reinterpret_cast<const sycl::float4 *>(res + off);
+    const sycl::float4 * w14 = reinterpret_cast<const sycl::float4 *>(w1);
+    const sycl::float4 * w24 = reinterpret_cast<const sycl::float4 *>(w2);
+
+    sycl::float4 v[2];
+    float        tmp1 = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int i = tid + k * block_size;
+        if (i < n4) {
+            v[k] = x4[i];
+            tmp1 += sycl::dot(v[k], v[k]);
+        }
+    }
+
+    auto wg_reduce_sum = [&](float val) {
+        val = warp_reduce_sum(val, item_ct1);
+        if (block_size > WARP_SIZE) {
+            const auto sub_group = item_ct1.get_sub_group();
+            const auto wi_in_sg  = sub_group.get_local_linear_id();
+            if (wi_in_sg == 0) {
+                s_sum[sub_group.get_group_linear_id()] = val;
+            }
+            sycl::group_barrier(item_ct1.get_group());
+            if (nwarps <= WARP_SIZE) {
+                val = (wi_in_sg < (size_t) nwarps) ? s_sum[wi_in_sg] : 0.0f;
+            } else {
+                const size_t nreduce = ceil_div(nwarps, WARP_SIZE);
+                val                  = 0.0f;
+                for (size_t i = 0; i < nreduce; i += 1) {
+                    val += s_sum[wi_in_sg + i * WARP_SIZE];
+                }
+            }
+            val = warp_reduce_sum(val, item_ct1);
+        }
+        return val;
+    };
+
+    const float scale1 = sycl::rsqrt(wg_reduce_sum(tmp1) / ncols + eps1);
+
+    sycl::float4 * s4 = reinterpret_cast<sycl::float4 *>(sum + off);
+    float          tmp2 = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int i = tid + k * block_size;
+        if (i < n4) {
+            const sycl::float4 u = scale1 * v[k] * w14[i] + r4[i];
+            v[k]                 = u;
+            s4[i]                = u;
+            tmp2 += sycl::dot(u, u);
+        }
+    }
+
+    if (block_size > WARP_SIZE) {
+        sycl::group_barrier(item_ct1.get_group());
+    }
+    const float scale2 = sycl::rsqrt(wg_reduce_sum(tmp2) / ncols + eps2);
+
+    sycl::float4 * d4 = reinterpret_cast<sycl::float4 *>(dst + off);
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int i = tid + k * block_size;
+        if (i < n4) {
+            d4[i] = scale2 * v[k] * w24[i];
+        }
+    }
+}
+
+static void rms_norm_add_rms_norm_f32_sycl(const float * x,
+                                           const float * w1,
+                                           const float * res,
+                                           float *       sum,
+                                           const float * w2,
+                                           float *       dst,
+                                           const int     ncols,
+                                           const int     nrows,
+                                           const float   eps1,
+                                           const float   eps2,
+                                           queue_ptr     stream,
+                                           int           device) {
+    const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
+    GGML_ASSERT(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
+    const sycl::range<3> global_dims(1, 1, nrows);
+    const sycl::range<3> block_dims(1, 1, work_group_size);
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> s_sum(sycl::range<1>(work_group_size / WARP_SIZE), cgh);
+        cgh.parallel_for(sycl::nd_range<3>(global_dims * block_dims, block_dims),
+                         [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                             rms_norm_add_rms_norm_f32(x, w1, res, sum, w2, dst, ncols, eps1, eps2,
+                                                       item_ct1, get_pointer(s_sum), work_group_size);
+                         });
+    });
+}
+
+bool ggml_sycl_op_rms_norm_add_rms_norm_fused(ggml_backend_sycl_context & ctx,
+                                              ggml_tensor *               rms1,
+                                              ggml_tensor *               mul1,
+                                              ggml_tensor *               add,
+                                              ggml_tensor *               rms2,
+                                              ggml_tensor *               mul2) {
+    ggml_tensor * x   = rms1->src[0];
+    ggml_tensor * w1  = mul1->src[0] == rms1 ? mul1->src[1] : mul1->src[0];
+    ggml_tensor * res = add->src[0] == mul1 ? add->src[1] : add->src[0];
+    ggml_tensor * w2  = mul2->src[0] == rms2 ? mul2->src[1] : mul2->src[0];
+    const int64_t ncols = add->ne[0];
+    const int     wg    = ggml_sycl_info().max_work_group_sizes[ctx.device];
+    if (add->ne[2] != 1 || add->ne[3] != 1 || ncols < 1024 || ncols % 4 != 0 || ncols > 8 * (int64_t) wg ||
+        w1->ne[1] != 1 || w2->ne[1] != 1) {
+        return false;
+    }
+    if (add->data == w2->data || mul2->data == w2->data) {
+        return false;
+    }
+    for (const ggml_tensor * t : { x, w1, res, add, w2, mul2 }) {
+        if (!ggml_is_contiguous(t) || (uintptr_t) t->data % 16 != 0) {
+            return false;
+        }
+    }
+    float eps1 = 0.0f;
+    float eps2 = 0.0f;
+    memcpy(&eps1, rms1->op_params, sizeof(float));
+    memcpy(&eps2, rms2->op_params, sizeof(float));
+    if (!(eps1 >= 0.0f) || !(eps2 >= 0.0f)) {
+        return false;
+    }
+    rms_norm_add_rms_norm_f32_sycl((const float *) x->data, (const float *) w1->data, (const float *) res->data,
+                                   (float *) add->data, (const float *) w2->data, (float *) mul2->data,
+                                   (int) ncols, (int) add->ne[1], eps1, eps2, ctx.stream(), ctx.device);
+    return true;
+}
+
 void ggml_sycl_op_rms_norm_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
 
