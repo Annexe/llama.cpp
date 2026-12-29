@@ -4356,17 +4356,48 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
         }
 
         if constexpr(quantize_enabled) {
-            dev[i].src1_ddq = dev[i].src1_ddq_alloc.alloc(ctx.pool(i), nrows1*src1_padded_col_size*q8_1_ts/q8_1_bs);
+            const size_t q_bytes = (size_t) nrows1 * (size_t) src1_padded_col_size * q8_1_ts / q8_1_bs;
+            constexpr bool is_q8_soa =
+                std::is_same_v<quantize_f<QK8_1 / WARP_SIZE>, quantize_and_reorder_q8_1_soa<QK8_1 / WARP_SIZE>>;
+            const bool use_q8_soa_cache =
+                is_q8_soa && !split && src1_on_device && src1_is_contiguous && q_bytes > 0 && q_bytes <= (64u << 20);
 
-            if (src1_on_device && src1_is_contiguous) {
-                scope_op_debug_print scope_dbg_print(__func__, "/quantize_row_q8_1_sycl", dst,
-                                                     /*num_src=*/2, " : converting src1 to Q8_1");
-                try {
-                    quantize_row_q8_1_sycl<quantize_f>(dev[i].src1_ddf, dev[i].src1_ddq, ne10, nrows1, src1_padded_col_size, stream);
-                } catch (sycl::exception const &exc) {
-                    std::cerr << "Quantize_row_q8_1_sycl error" << exc.what() << "Exception caught at file:" << __FILE__
-                              << ", line:" << __LINE__ << std::endl;
-                    std::exit(1);
+            if (use_q8_soa_cache) {
+                auto & c = ctx.src1_q8_soa_cache;
+                if (c.valid && c.stream == stream && c.src_ptr == dev[i].src1_ddf &&
+                    c.ne10 == ne10 && c.nrows1 == nrows1 && c.padded == src1_padded_col_size) {
+                    dev[i].src1_ddq = c.buf;
+                } else {
+                    c.ensure_cap(q_bytes, stream);
+                    scope_op_debug_print scope_dbg_print(__func__, "/quantize_row_q8_1_sycl", dst,
+                                                         /*num_src=*/2, " : converting src1 to Q8_1 (cached)");
+                    try {
+                        quantize_row_q8_1_sycl<quantize_f>(dev[i].src1_ddf, c.buf, ne10, nrows1, src1_padded_col_size, stream);
+                    } catch (sycl::exception const &exc) {
+                        std::cerr << "Quantize_row_q8_1_sycl error" << exc.what() << "Exception caught at file:" << __FILE__
+                                  << ", line:" << __LINE__ << std::endl;
+                        std::exit(1);
+                    }
+                    c.src_ptr = dev[i].src1_ddf;
+                    c.ne10    = ne10;
+                    c.nrows1  = nrows1;
+                    c.padded  = src1_padded_col_size;
+                    c.valid   = true;
+                    dev[i].src1_ddq = c.buf;
+                }
+            } else {
+                dev[i].src1_ddq = dev[i].src1_ddq_alloc.alloc(ctx.pool(i), q_bytes);
+
+                if (src1_on_device && src1_is_contiguous) {
+                    scope_op_debug_print scope_dbg_print(__func__, "/quantize_row_q8_1_sycl", dst,
+                                                         /*num_src=*/2, " : converting src1 to Q8_1");
+                    try {
+                        quantize_row_q8_1_sycl<quantize_f>(dev[i].src1_ddf, dev[i].src1_ddq, ne10, nrows1, src1_padded_col_size, stream);
+                    } catch (sycl::exception const &exc) {
+                        std::cerr << "Quantize_row_q8_1_sycl error" << exc.what() << "Exception caught at file:" << __FILE__
+                                  << ", line:" << __LINE__ << std::endl;
+                        std::exit(1);
+                    }
                 }
             }
         }
@@ -7685,18 +7716,25 @@ static size_t ggml_sycl_tensor_span_bytes(const ggml_tensor * t) {
 
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     sycl_ctx->src1_f16_cache.invalidate();
+    sycl_ctx->src1_q8_soa_cache.invalidate();
     int prev_i = 0;
     ggml_sycl_conv_window_match conv_window;
     for (int i = 0; i < cgraph->n_nodes; i++) {
-        if (sycl_ctx->src1_f16_cache.valid) {
+        if (sycl_ctx->src1_f16_cache.valid || sycl_ctx->src1_q8_soa_cache.valid) {
             for (int k = prev_i; k < i; ++k) {
                 const ggml_tensor * w = cgraph->nodes[k];
                 if (!ggml_sycl_is_view_or_noop(w) && (w->flags & GGML_TENSOR_FLAG_COMPUTE) && w->data != nullptr) {
                     if (w->op == GGML_OP_SET_ROWS) {
                         continue;
                     }
-                    sycl_ctx->src1_f16_cache.invalidate_if_overlaps(w->data, ggml_sycl_tensor_span_bytes(w));
-                    if (!sycl_ctx->src1_f16_cache.valid) {
+                    const size_t span = ggml_sycl_tensor_span_bytes(w);
+                    if (sycl_ctx->src1_f16_cache.valid) {
+                        sycl_ctx->src1_f16_cache.invalidate_if_overlaps(w->data, span);
+                    }
+                    if (sycl_ctx->src1_q8_soa_cache.valid) {
+                        sycl_ctx->src1_q8_soa_cache.invalidate_if_overlaps(w->data, span);
+                    }
+                    if (!sycl_ctx->src1_f16_cache.valid && !sycl_ctx->src1_q8_soa_cache.valid) {
                         break;
                     }
                 }

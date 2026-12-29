@@ -616,6 +616,63 @@ struct ggml_backend_sycl_context {
 
     std::unique_ptr<ggml_sycl_pool> host_pools[GGML_SYCL_MAX_DEVICES];
 
+    // Single-entry cache of the most recent Q8_1 SoA-quantized src1 activation
+    // (reused across sibling projections sharing the same input, e.g. Q/K/V/gate).
+    struct src1_q8_soa_cache_t {
+        char *          buf       = nullptr;
+        size_t          cap_bytes = 0;
+        dpct::queue_ptr stream    = nullptr;
+        const float *   src_ptr   = nullptr;
+        int64_t         ne10      = 0;
+        int64_t         nrows1    = 0;
+        int64_t         padded    = 0;
+        bool            valid     = false;
+
+        void invalidate() { valid = false; }
+
+        void invalidate_if_overlaps(const void * ptr, size_t nbytes) {
+            if (!valid || src_ptr == nullptr || nbytes == 0) {
+                return;
+            }
+            const size_t    src_bytes = (size_t) nrows1 * (size_t) ne10 * sizeof(float);
+            const uintptr_t a0        = (uintptr_t) src_ptr;
+            const uintptr_t a1        = a0 + src_bytes;
+            const uintptr_t b0        = (uintptr_t) ptr;
+            const uintptr_t b1        = b0 + nbytes;
+            if (a0 < b1 && b0 < a1) {
+                valid = false;
+            }
+        }
+
+        std::vector<std::pair<char *, dpct::queue_ptr>> retired;
+
+        void ensure_cap(size_t bytes, dpct::queue_ptr q) {
+            if (cap_bytes < bytes || stream != q) {
+                if (buf != nullptr && stream != nullptr) {
+                    // Keep prior buffers alive so previously recorded SYCL graphs
+                    // referencing them cannot hit a use-after-free.
+                    retired.emplace_back(buf, stream);
+                    buf       = nullptr;
+                    cap_bytes = 0;
+                }
+                const size_t alloc_bytes = std::max<size_t>(bytes, 4u << 20);
+                buf       = sycl::malloc_device<char>(alloc_bytes, *q);
+                cap_bytes = alloc_bytes;
+                stream    = q;
+                valid     = false;
+            }
+        }
+
+        ~src1_q8_soa_cache_t() {
+            if (buf != nullptr && stream != nullptr) {
+                sycl::free(buf, *stream);
+            }
+            for (auto & r : retired) {
+                sycl::free(r.first, *r.second);
+            }
+        }
+    } src1_q8_soa_cache;
+
     std::vector<mmid_row_mapping> mmid_row_mapping_host;
     std::vector<ggml_sycl_grouped_gemm_tile> mmid_tile_schedule_host;
 
