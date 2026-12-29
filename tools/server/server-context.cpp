@@ -4935,13 +4935,21 @@ private:
                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
                         // create checkpoints that many tokens before the end of the prompt:
                         //  - 4 + n_ubatch
-                        //  - 4
+                        //  - 4 (skip when a checkpoint already covers last_user_pos within n_ubatch of the end)
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            const bool has_recent_user_ckpt =
+                                last_user_pos >= 0 &&
+                                slot.task->n_tokens() - last_user_pos <= n_ubatch &&
+                                !slot.prompt.checkpoints.empty() &&
+                                slot.prompt.checkpoints.back()->n_tokens >= last_user_pos;
+                            const int checkpoint_offsets[] = {4 + n_ubatch, has_recent_user_ckpt ? 0 : 4};
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
+                                if (offset <= 0) {
+                                    continue;
+                                }
                                 const int n_last = std::min(n_batch, offset);
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     should_break = true;
