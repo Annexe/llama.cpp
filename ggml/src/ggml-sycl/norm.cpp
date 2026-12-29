@@ -1,8 +1,14 @@
 #include "norm.hpp"
 
+#include <algorithm>
+
 #include "fusion.hpp"
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/presets.hpp"
+
+static int rms_norm_wg_size(int device) {
+    return std::min(ggml_sycl_info().max_work_group_sizes[device], WARP_SIZE * WARP_SIZE);
+}
 
 static void norm_f32(const float* x, float* dst, const int ncols,
     const int64_t src_stride_col, const int64_t src_stride_row, const int64_t src_stride_channel, const int64_t src_stride_sample,
@@ -131,11 +137,12 @@ static void group_norm_f32(const float* x, float* dst, const int64_t group_size,
     }
 }
 
-template <bool do_multiply = false, bool do_add = false>
-static void rms_norm_f32(const float* x, float* dst, const int ncols,
+template <bool do_multiply = false, bool do_add = false, int K_MAX = 0, int DIM = 3>
+static void rms_norm_f32_row(const float* x, float* dst, const int ncols,
     const int64_t src_stride_col, const int64_t src_stride_row, const int64_t src_stride_channel, const int64_t src_stride_sample,
     const int64_t dst_stride_col, const int64_t dst_stride_row, const int64_t dst_stride_channel, const int64_t dst_stride_sample,
-    const float eps, const sycl::nd_item<3>& item_ct1, float* s_sum, int block_size,
+    const float eps, const int sample, const int channel, const int row, const int tid,
+    const sycl::nd_item<DIM>& item_ct1, float* s_sum, int block_size,
     const float* mul = nullptr, const int64_t mul_stride_row = 0, const int64_t mul_stride_channel = 0,
     const int64_t mul_stride_sample = 0, const int mul_nrows = 0, const int mul_nchannels = 0, const int mul_nsamples = 0,
     const float* add = nullptr, const int64_t add_stride_row = 0, const int64_t add_stride_channel = 0,
@@ -144,14 +151,7 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
 
     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
 
-    const int sample  = item_ct1.get_group(0);
-    const int channel = item_ct1.get_group(1);
-    const int row     = item_ct1.get_group(2);
-
-    const int nthreads = item_ct1.get_local_range(2);
-
-    const int tid = item_ct1.get_local_id(2);
-    const int nwarps = nthreads / WARP_SIZE;
+    const int nwarps = block_size / WARP_SIZE;
 
     const auto src_offset = calculate_offset<3>({src_stride_sample, src_stride_channel, src_stride_row}, {sample, channel, row});
     const auto dst_offset = calculate_offset<3>({dst_stride_sample, dst_stride_channel, dst_stride_row}, {sample, channel, row});
@@ -175,7 +175,7 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
 
     float tmp = 0.0f; // partial sum for thread in warp
 
-    // float4 path for contiguous, 16-byte aligned rows (decode), views and odd lengths stay strided
+    // float4 path for contiguous, 16-byte aligned rows; views and odd lengths stay strided
     bool contig = src_stride_col == 1 && dst_stride_col == 1 && ncols % 4 == 0 && (uintptr_t) x % 16 == 0 &&
                   (uintptr_t) dst % 16 == 0;
     if constexpr (do_multiply) {
@@ -185,6 +185,68 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
         contig = contig && (uintptr_t) add % 16 == 0;
     }
     const int n4 = ncols / 4;
+
+    if constexpr (K_MAX > 0) {
+        if (contig && n4 <= K_MAX * block_size) {
+            const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
+            sycl::float4 r[K_MAX];
+#pragma unroll
+            for (int k = 0; k < K_MAX; ++k) {
+                const int i = tid + k * block_size;
+                if (i < n4) {
+                    r[k] = x4[i];
+                    tmp += sycl::dot(r[k], r[k]);
+                }
+            }
+
+            tmp = warp_reduce_sum<WARP_SIZE>(tmp);
+            if constexpr (DIM == 3) {
+                if (block_size > WARP_SIZE) {
+                    const auto sub_group = item_ct1.get_sub_group();
+                    const auto sg_id     = sub_group.get_group_linear_id();
+                    const auto wi_in_sg  = sub_group.get_local_linear_id();
+                    if (wi_in_sg == 0) {
+                        s_sum[sg_id] = tmp;
+                    }
+                    sycl::group_barrier(item_ct1.get_group());
+                    if (nwarps <= WARP_SIZE) {
+                        tmp = (wi_in_sg < (size_t) nwarps) ? s_sum[wi_in_sg] : 0.0f;
+                    } else {
+                        const size_t nreduce = ceil_div(nwarps, WARP_SIZE);
+                        tmp = 0.f;
+                        for (size_t i = 0; i < nreduce; i += 1) {
+                            tmp += s_sum[wi_in_sg + i * WARP_SIZE];
+                        }
+                    }
+                    tmp = warp_reduce_sum<WARP_SIZE>(tmp);
+                }
+            }
+
+            const float mean  = tmp / ncols;
+            const float scale = sycl::rsqrt(mean + eps);
+
+            sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst);
+            const sycl::float4 * m4 = reinterpret_cast<const sycl::float4 *>(mul);
+            const sycl::float4 * a4 = reinterpret_cast<const sycl::float4 *>(add);
+#pragma unroll
+            for (int k = 0; k < K_MAX; ++k) {
+                const int i = tid + k * block_size;
+                if (i < n4) {
+                    if constexpr (do_multiply && do_add) {
+                        const sycl::float4 m = m4[i];
+                        const sycl::float4 a = a4[i];
+                        d4[i]                = scale * r[k] * m + a;
+                    } else if constexpr (do_multiply) {
+                        const sycl::float4 m = m4[i];
+                        d4[i]                = scale * r[k] * m;
+                    } else {
+                        d4[i] = scale * r[k] * scale_mul;
+                    }
+                }
+            }
+            return;
+        }
+    }
 
     if (contig) {
         const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
@@ -200,23 +262,28 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
     }
 
     // sum up partial sums
-    tmp = warp_reduce_sum(tmp, item_ct1);
-    if (block_size > WARP_SIZE) {
-        const auto sub_group = item_ct1.get_sub_group();
-        const auto sg_id = sub_group.get_group_linear_id();
-        const auto wi_in_sg = sub_group.get_local_linear_id();
-        if (wi_in_sg == 0) {
-            s_sum[sg_id] = tmp;
-        }
+    tmp = warp_reduce_sum<WARP_SIZE>(tmp);
+    if constexpr (DIM == 3) {
+        if (block_size > WARP_SIZE) {
+            const auto sub_group = item_ct1.get_sub_group();
+            const auto sg_id = sub_group.get_group_linear_id();
+            const auto wi_in_sg = sub_group.get_local_linear_id();
+            if (wi_in_sg == 0) {
+                s_sum[sg_id] = tmp;
+            }
 
-        sycl::group_barrier(item_ct1.get_group());
-        const size_t nreduce = ceil_div(nwarps, WARP_SIZE);
-        tmp = 0.f;
-        for (size_t i = 0; i < nreduce; i += 1)
-        {
-            tmp += s_sum[wi_in_sg + i * WARP_SIZE];
+            sycl::group_barrier(item_ct1.get_group());
+            if (nwarps <= WARP_SIZE) {
+                tmp = (wi_in_sg < (size_t) nwarps) ? s_sum[wi_in_sg] : 0.0f;
+            } else {
+                const size_t nreduce = ceil_div(nwarps, WARP_SIZE);
+                tmp = 0.f;
+                for (size_t i = 0; i < nreduce; i += 1) {
+                    tmp += s_sum[wi_in_sg + i * WARP_SIZE];
+                }
+            }
+            tmp = warp_reduce_sum<WARP_SIZE>(tmp);
         }
-        tmp = warp_reduce_sum(tmp, item_ct1);
     }
 
     const float mean = tmp / ncols;
@@ -378,50 +445,100 @@ static void group_norm_f32_sycl(const float* x, float* dst,
     }
 }
 
+template <bool do_multiply = false, bool do_add = false>
+static void rms_norm_f32_launch(const float* x, float* dst, const int ncols, const int nrows,
+    const int nchannels, const int nsamples,
+    const int64_t src_stride_col, const int64_t src_stride_row, const int64_t src_stride_channel, const int64_t src_stride_sample,
+    const int64_t dst_stride_col, const int64_t dst_stride_row, const int64_t dst_stride_channel, const int64_t dst_stride_sample,
+    const float eps, queue_ptr stream, int device,
+    const float* mul = nullptr, const int64_t mul_stride_row = 0, const int64_t mul_stride_channel = 0,
+    const int64_t mul_stride_sample = 0, const int mul_nrows = 0, const int mul_nchannels = 0, const int mul_nsamples = 0,
+    const float* add = nullptr, const int64_t add_stride_row = 0, const int64_t add_stride_channel = 0,
+    const int64_t add_stride_sample = 0, const int add_nrows = 0, const int add_nchannels = 0, const int add_nsamples = 0,
+    const float scale_mul = 1.0f) {
+
+    const size_t total_rows = (size_t) nsamples * (size_t) nchannels * (size_t) nrows;
+    if (total_rows == 0) {
+        return;
+    }
+    const sycl::range<3> global_dims(nsamples, nchannels, nrows);
+    if (ncols < 1024) {
+        const sycl::range<3> block_dims(1, 1, WARP_SIZE);
+        auto launch_small = [&](auto k_tag) {
+            constexpr int K_MAX = decltype(k_tag)::value;
+            stream->parallel_for(
+                sycl::nd_range<3>(global_dims * block_dims, block_dims),
+                [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    const int sample  = item_ct1.get_group(0);
+                    const int channel = item_ct1.get_group(1);
+                    const int row     = item_ct1.get_group(2);
+                    const int tid     = item_ct1.get_local_id(2);
+                    rms_norm_f32_row<do_multiply, do_add, K_MAX, 3>(x, dst, ncols,
+                        src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
+                        dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
+                        eps, sample, channel, row, tid, item_ct1, nullptr, WARP_SIZE,
+                        mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples,
+                        add, add_stride_row, add_stride_channel, add_stride_sample, add_nrows, add_nchannels, add_nsamples,
+                        scale_mul);
+                });
+        };
+        if (ncols <= 16 * WARP_SIZE) {
+            launch_small(std::integral_constant<int, 4>{});
+        } else {
+            launch_small(std::integral_constant<int, 0>{});
+        }
+    } else {
+        const int work_group_size = (total_rows < 16)
+            ? ggml_sycl_info().max_work_group_sizes[device]
+            : rms_norm_wg_size(device);
+        assert(work_group_size % WARP_SIZE == 0);
+        const sycl::range<3> block_dims(1, 1, work_group_size);
+        auto launch_large = [&](auto k_tag) {
+            constexpr int K_MAX = decltype(k_tag)::value;
+            stream->submit([&](sycl::handler& cgh) {
+                sycl::local_accessor<float, 1> s_sum_acc_ct1(sycl::range<1>(work_group_size / WARP_SIZE), cgh);
+                cgh.parallel_for(
+                    sycl::nd_range<3>(global_dims * block_dims, block_dims),
+                    [=](sycl::nd_item<3> item_ct1)
+                    [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                        const int sample  = item_ct1.get_group(0);
+                        const int channel = item_ct1.get_group(1);
+                        const int row     = item_ct1.get_group(2);
+                        const int tid     = item_ct1.get_local_id(2);
+                        rms_norm_f32_row<do_multiply, do_add, K_MAX, 3>(x, dst, ncols,
+                            src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
+                            dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
+                            eps, sample, channel, row, tid, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size,
+                            mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples,
+                            add, add_stride_row, add_stride_channel, add_stride_sample, add_nrows, add_nchannels, add_nsamples,
+                            scale_mul);
+                    });
+            });
+        };
+        if (total_rows < 16) {
+            if (ncols <= 8 * work_group_size) {
+                launch_large(std::integral_constant<int, 2>{});
+            } else {
+                launch_large(std::integral_constant<int, 0>{});
+            }
+        } else if (ncols <= 8 * work_group_size) {
+            launch_large(std::integral_constant<int, 2>{});
+        } else if (ncols <= 24 * work_group_size) {
+            launch_large(std::integral_constant<int, 6>{});
+        } else {
+            launch_large(std::integral_constant<int, 0>{});
+        }
+    }
+}
+
 static void rms_norm_f32_sycl(const float* x, float* dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
     const int64_t src_stride_col, const int64_t src_stride_row, const int64_t src_stride_channel, const int64_t src_stride_sample,
     const int64_t dst_stride_col, const int64_t dst_stride_row, const int64_t dst_stride_channel, const int64_t dst_stride_sample,
     const float eps, queue_ptr stream, int device) {
-    // printf("%s ncols=%d, nrows=%d, WARP_SIZE=%d\n", __func__, ncols, nrows, WARP_SIZE);
-
-    const sycl::range<3> global_dims(nsamples, nchannels, nrows);
-    if (ncols < 1024) {
-        const sycl::range<3> block_dims(1, 1, WARP_SIZE);
-        stream->submit([&](sycl::handler& cgh) {
-            cgh.parallel_for(
-                sycl::nd_range<3>(global_dims * block_dims, block_dims),
-                [=](sycl::nd_item<3> item_ct1)
-                [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                    rms_norm_f32(x, dst, ncols,
-                        src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
-                        dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-                        eps, item_ct1, nullptr, WARP_SIZE);
-                });
-            });
-    }
-    else {
-        const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
-        assert(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
-        const sycl::range<3> block_dims(1, 1, work_group_size);
-        /*
-        DPCT1049:19: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
-        stream->submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> s_sum_acc_ct1(sycl::range<1>(work_group_size / WARP_SIZE),
-                cgh);
-            cgh.parallel_for(
-                sycl::nd_range<3>(global_dims * block_dims, block_dims),
-                [=](sycl::nd_item<3> item_ct1)
-                [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                    rms_norm_f32(x, dst, ncols,
-                        src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
-                        dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-                        eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size);
-                });
-            });
-    }
+    rms_norm_f32_launch<false, false>(x, dst, ncols, nrows, nchannels, nsamples,
+        src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
+        dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
+        eps, stream, device);
 }
 
 static void rms_norm_scale_f32_sycl(const float* x, float* dst, const int ncols, const int nrows,
@@ -429,45 +546,13 @@ static void rms_norm_scale_f32_sycl(const float* x, float* dst, const int ncols,
     const int64_t src_stride_col, const int64_t src_stride_row, const int64_t src_stride_channel, const int64_t src_stride_sample,
     const int64_t dst_stride_col, const int64_t dst_stride_row, const int64_t dst_stride_channel, const int64_t dst_stride_sample,
     const float eps, const float scale_mul, queue_ptr stream, int device) {
-    const sycl::range<3> global_dims(nsamples, nchannels, nrows);
-    if (ncols < 1024) {
-        const sycl::range<3> block_dims(1, 1, WARP_SIZE);
-        stream->submit([&](sycl::handler& cgh) {
-            cgh.parallel_for(
-                sycl::nd_range<3>(global_dims * block_dims, block_dims),
-                [=](sycl::nd_item<3> item_ct1)
-                [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                    rms_norm_f32(x, dst, ncols,
-                        src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
-                        dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-                        eps, item_ct1, nullptr, WARP_SIZE,
-                        nullptr, 0, 0, 0, 0, 0, 0,
-                        nullptr, 0, 0, 0, 0, 0, 0,
-                        scale_mul);
-                });
-            });
-    }
-    else {
-        const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
-        assert(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
-        const sycl::range<3> block_dims(1, 1, work_group_size);
-        stream->submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> s_sum_acc_ct1(sycl::range<1>(work_group_size / WARP_SIZE),
-                cgh);
-            cgh.parallel_for(
-                sycl::nd_range<3>(global_dims * block_dims, block_dims),
-                [=](sycl::nd_item<3> item_ct1)
-                [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                    rms_norm_f32(x, dst, ncols,
-                        src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
-                        dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-                        eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size,
-                        nullptr, 0, 0, 0, 0, 0, 0,
-                        nullptr, 0, 0, 0, 0, 0, 0,
-                        scale_mul);
-                });
-            });
-    }
+    rms_norm_f32_launch<false, false>(x, dst, ncols, nrows, nchannels, nsamples,
+        src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
+        dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
+        eps, stream, device,
+        nullptr, 0, 0, 0, 0, 0, 0,
+        nullptr, 0, 0, 0, 0, 0, 0,
+        scale_mul);
 }
 
 static void rms_norm_mul_f32_sycl(const float* x, const float* mul, float* dst, const int ncols, const int nrows,
@@ -477,40 +562,11 @@ static void rms_norm_mul_f32_sycl(const float* x, const float* mul, float* dst, 
         const int64_t mul_stride_row, const int64_t mul_stride_channel, const int64_t mul_stride_sample,
         const int mul_nrows, const int mul_nchannels, const int mul_nsamples,
         const float eps, queue_ptr stream, int device) {
-    const sycl::range<3> global_dims(nsamples, nchannels, nrows);
-    if (ncols < 1024) {
-        const sycl::range<3> block_dims(1, 1, WARP_SIZE);
-        stream->submit([&](sycl::handler& cgh) {
-            cgh.parallel_for(
-                sycl::nd_range<3>(global_dims * block_dims, block_dims),
-                [=](sycl::nd_item<3> item_ct1)
-                [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                    rms_norm_f32<true>(x, dst, ncols,
-                        src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
-                        dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-                        eps, item_ct1, nullptr, WARP_SIZE,
-                        mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples);
-                });
-            });
-    }
-    else {
-        const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
-        assert(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
-        const sycl::range<3> block_dims(1, 1, work_group_size);
-        stream->submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> s_sum_acc_ct1(sycl::range<1>(work_group_size / WARP_SIZE), cgh);
-            cgh.parallel_for(
-                sycl::nd_range<3>(global_dims * block_dims, block_dims),
-                [=](sycl::nd_item<3> item_ct1)
-                [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                    rms_norm_f32<true>(x, dst, ncols,
-                        src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
-                        dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-                        eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size,
-                        mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples);
-                });
-            });
-    }
+    rms_norm_f32_launch<true, false>(x, dst, ncols, nrows, nchannels, nsamples,
+        src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
+        dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
+        eps, stream, device,
+        mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples);
 }
 
 static void rms_norm_mul_add_f32_sycl(const float* x, const float* mul, const float* add, float* dst,
@@ -522,42 +578,12 @@ static void rms_norm_mul_add_f32_sycl(const float* x, const float* mul, const fl
         const int64_t add_stride_row, const int64_t add_stride_channel, const int64_t add_stride_sample,
         const int add_nrows, const int add_nchannels, const int add_nsamples,
         const float eps, queue_ptr stream, int device) {
-    const sycl::range<3> global_dims(nsamples, nchannels, nrows);
-    if (ncols < 1024) {
-        const sycl::range<3> block_dims(1, 1, WARP_SIZE);
-        stream->submit([&](sycl::handler& cgh) {
-            cgh.parallel_for(
-                sycl::nd_range<3>(global_dims * block_dims, block_dims),
-                [=](sycl::nd_item<3> item_ct1)
-                [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                    rms_norm_f32<true, true>(x, dst, ncols,
-                        src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
-                        dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-                        eps, item_ct1, nullptr, WARP_SIZE,
-                        mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples,
-                        add, add_stride_row, add_stride_channel, add_stride_sample, add_nrows, add_nchannels, add_nsamples);
-                });
-            });
-    }
-    else {
-        const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
-        assert(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
-        const sycl::range<3> block_dims(1, 1, work_group_size);
-        stream->submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> s_sum_acc_ct1(sycl::range<1>(work_group_size / WARP_SIZE), cgh);
-            cgh.parallel_for(
-                sycl::nd_range<3>(global_dims * block_dims, block_dims),
-                [=](sycl::nd_item<3> item_ct1)
-                [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                    rms_norm_f32<true, true>(x, dst, ncols,
-                        src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
-                        dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-                        eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size,
-                        mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples,
-                        add, add_stride_row, add_stride_channel, add_stride_sample, add_nrows, add_nchannels, add_nsamples);
-                });
-            });
-    }
+    rms_norm_f32_launch<true, true>(x, dst, ncols, nrows, nchannels, nsamples,
+        src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
+        dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
+        eps, stream, device,
+        mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples,
+        add, add_stride_row, add_stride_channel, add_stride_sample, add_nrows, add_nchannels, add_nsamples);
 }
 
 template<int warp_size>
@@ -984,14 +1010,19 @@ static void add_rms_norm_mul_f32(const float *            a,
     tmp              = warp_reduce_sum(tmp, item_ct1);
     if (block_size > WARP_SIZE) {
         const auto sub_group = item_ct1.get_sub_group();
-        if (sub_group.get_local_linear_id() == 0) {
+        const auto wi_in_sg  = sub_group.get_local_linear_id();
+        if (wi_in_sg == 0) {
             s_sum[sub_group.get_group_linear_id()] = tmp;
         }
         sycl::group_barrier(item_ct1.get_group());
-        const size_t nreduce = ceil_div(nwarps, WARP_SIZE);
-        tmp                  = 0.0f;
-        for (size_t i = 0; i < nreduce; i += 1) {
-            tmp += s_sum[sub_group.get_local_linear_id() + i * WARP_SIZE];
+        if (nwarps <= WARP_SIZE) {
+            tmp = (wi_in_sg < (size_t) nwarps) ? s_sum[wi_in_sg] : 0.0f;
+        } else {
+            const size_t nreduce = ceil_div(nwarps, WARP_SIZE);
+            tmp                  = 0.0f;
+            for (size_t i = 0; i < nreduce; i += 1) {
+                tmp += s_sum[wi_in_sg + i * WARP_SIZE];
+            }
         }
         tmp = warp_reduce_sum(tmp, item_ct1);
     }
@@ -1024,8 +1055,9 @@ static void add_rms_norm_mul_f32_sycl(const float * a,
                                       const float   eps,
                                       queue_ptr     stream,
                                       int           device) {
-    const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
-    GGML_ASSERT(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
+    const int wg_small = rms_norm_wg_size(device);
+    const int work_group_size = (nrows >= 16 && ncols <= 8 * wg_small) ? wg_small : ggml_sycl_info().max_work_group_sizes[device];
+    GGML_ASSERT(work_group_size % WARP_SIZE == 0);
     const sycl::range<3> global_dims(1, 1, nrows);
     const sycl::range<3> block_dims(1, 1, work_group_size);
     stream->submit([&](sycl::handler & cgh) {

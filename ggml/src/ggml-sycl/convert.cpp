@@ -671,6 +671,73 @@ static void convert_unary_nc_sycl(const void * __restrict__ vx, dst_t * __restri
                                   const int64_t s01, const int64_t s02, const int64_t s03, dpct::queue_ptr queue) {
     dpct::has_capability_or_fail(queue->get_device(), { sycl::aspect::fp16 });
 
+    if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, sycl::half>) {
+        if (ne01 == 1 && ne02 == 1 && ne03 == 1 && ne00 > 0) {
+            if ((ne00 % 8) == 0 && ((uintptr_t) vx & 15) == 0 && ((uintptr_t) y & 15) == 0) {
+                const int64_t n8 = ne00 / 8;
+                const size_t  g  = ((size_t) (n8 + 255) / 256) * 256;
+                const sycl::float4 * x4 = static_cast<const sycl::float4 *>(vx);
+                sycl::uint4 *        y8 = reinterpret_cast<sycl::uint4 *>(y);
+                queue->parallel_for(sycl::nd_range<1>(sycl::range<1>(g), sycl::range<1>(256)),
+                    [=](sycl::nd_item<1> it) {
+                        const int64_t i = (int64_t) it.get_global_id(0);
+                        if (i >= n8) return;
+                        const sycl::float4 a = x4[2 * i];
+                        const sycl::float4 b = x4[2 * i + 1];
+                        const sycl::half4 h0 = a.convert<sycl::half, sycl::rounding_mode::rte>();
+                        const sycl::half4 h1 = b.convert<sycl::half, sycl::rounding_mode::rte>();
+                        const sycl::uint2 lo = sycl::bit_cast<sycl::uint2>(h0);
+                        const sycl::uint2 hi = sycl::bit_cast<sycl::uint2>(h1);
+                        y8[i] = sycl::uint4(lo.x(), lo.y(), hi.x(), hi.y());
+                    });
+                return;
+            }
+            if ((ne00 % 4) == 0 && ((uintptr_t) vx & 15) == 0 && ((uintptr_t) y & 7) == 0) {
+                const int64_t n4 = ne00 / 4;
+                const size_t  g  = ((size_t) (n4 + 255) / 256) * 256;
+                const sycl::float4 * x4 = static_cast<const sycl::float4 *>(vx);
+                sycl::half4 *        y4 = reinterpret_cast<sycl::half4 *>(y);
+                queue->parallel_for(sycl::nd_range<1>(sycl::range<1>(g), sycl::range<1>(256)),
+                    [=](sycl::nd_item<1> it) {
+                        const int64_t i = (int64_t) it.get_global_id(0);
+                        if (i >= n4) return;
+                        y4[i] = x4[i].convert<sycl::half, sycl::rounding_mode::rte>();
+                    });
+                return;
+            }
+        }
+        if (ne00 > 0 && ne01 > 0 && ne02 > 0 && ne03 > 0 &&
+            (ne00 % 4) == 0 && (s01 % 4) == 0 && (s02 % 4) == 0 && (s03 % 4) == 0 &&
+            ((uintptr_t) vx & 15) == 0 && ((uintptr_t) y & 7) == 0) {
+            const int64_t n4   = ne00 / 4;
+            const int64_t s1_4 = s01 / 4;
+            const int64_t s2_4 = s02 / 4;
+            const int64_t s3_4 = s03 / 4;
+            sycl::range<3> global_size(ne02 * ne03, ne01, ceil_div(n4, (int64_t) SYCL_DEQUANTIZE_BLOCK_SIZE));
+            int64_t downsized_workgroup = downsample_sycl_global_range(
+                (int64_t) (global_size[0] * global_size[1] * global_size[2]), SYCL_DEQUANTIZE_BLOCK_SIZE);
+            GGML_ASSERT(downsized_workgroup >= 1);
+            sycl::range<3> workgroup_size(1, 1, downsized_workgroup);
+            const sycl::float4 * x4 = static_cast<const sycl::float4 *>(vx);
+            sycl::half4 *        y4 = reinterpret_cast<sycl::half4 *>(y);
+            queue->parallel_for(sycl::nd_range<3>(global_size * workgroup_size, workgroup_size),
+                [=](sycl::nd_item<3> item_ct1) {
+                    const int64_t wg_sz = item_ct1.get_local_range(2);
+                    const int64_t gid   = item_ct1.get_local_id(2) + wg_sz * item_ct1.get_group(2);
+                    const int64_t i01   = item_ct1.get_group(1);
+                    const int64_t i02   = item_ct1.get_group(0) % ne02;
+                    const int64_t i03   = item_ct1.get_group(0) / ne02;
+                    const int64_t ix    = i03 * s3_4 + i02 * s2_4 + i01 * s1_4;
+                    const int64_t iy    = ((i03 * ne02 + i02) * ne01 + i01) * n4;
+                    const int64_t step  = wg_sz * item_ct1.get_group_range(2);
+                    for (int64_t i00 = gid; i00 < n4; i00 += step) {
+                        y4[iy + i00] = x4[ix + i00].convert<sycl::half, sycl::rounding_mode::rte>();
+                    }
+                });
+            return;
+        }
+    }
+
     sycl::range<3> global_size(ne02 * ne03, ne01, ceil_div(ne00, SYCL_DEQUANTIZE_BLOCK_SIZE));
 
     // decrease global range when it exceeds the max int
