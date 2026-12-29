@@ -681,6 +681,45 @@ struct ggml_backend_sycl_context {
     }
 
     ggml_sycl_pool & host_pool() { return host_pool(device); }
+
+    // 1-entry cache for F32->F16 src1 conversions reused across sibling mul_mat ops
+    // (e.g. Q/K/V/attn_gate sharing attn_inp, ffn_up/ffn_gate sharing ffn_norm).
+    struct src1_f16_cache_t {
+        const void * src_ptr   = nullptr;
+        size_t       src_bytes = 0;
+        size_t       ne        = 0;
+        int          src_type  = -1;
+        const void * conv_fn   = nullptr;
+        queue_ptr    stream    = nullptr;
+        sycl::half * buf       = nullptr;
+        size_t       cap_ne    = 0;
+        bool         valid     = false;
+
+        ~src1_f16_cache_t() {
+            if (buf != nullptr && stream != nullptr) {
+                sycl::free(buf, *stream);
+            }
+        }
+
+        void invalidate() {
+            valid     = false;
+            src_ptr   = nullptr;
+            src_bytes = 0;
+        }
+
+        void invalidate_if_overlaps(const void * ptr, size_t bytes) {
+            if (!valid || ptr == nullptr || bytes == 0) {
+                return;
+            }
+            const uintptr_t a0 = (uintptr_t) src_ptr;
+            const uintptr_t a1 = a0 + src_bytes;
+            const uintptr_t b0 = (uintptr_t) ptr;
+            const uintptr_t b1 = b0 + bytes;
+            if (a0 < b1 && b0 < a1) {
+                invalidate();
+            }
+        }
+    } src1_f16_cache;
 };
 
 // common device functions
