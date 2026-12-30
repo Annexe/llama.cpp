@@ -3107,6 +3107,9 @@ private:
     }
 
     bool can_skip_speculative_batch(const common_batch & view, int32_t n_batch_cur) {
+        if (params_base.swa_full) {
+            return false;
+        }
         const int32_t spec_swa_bound = common_speculative_swa_bound(spec.get());
         if (spec_swa_bound <= 0 || view.size() <= 0 || view.has_embd()) {
             return false;

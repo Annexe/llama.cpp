@@ -1335,6 +1335,8 @@ public:
                         (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
                     --start_offset;
                 }
+                // Snap down to a ubatch boundary so we never trim a few tokens into an odd chunk (e.g. 2048 -> 2047).
+                start_offset = (start_offset / n_ubatch) * n_ubatch;
                 // Clear stale draft KV whenever a gap precedes the kept window (including when start_offset == 0 after a skipped batch).
                 const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
                 const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
