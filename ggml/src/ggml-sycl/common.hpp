@@ -801,9 +801,32 @@ struct ggml_backend_sycl_context {
         size_t       cap_ne    = 0;
         bool         valid     = false;
 
+        std::vector<std::pair<sycl::half *, dpct::queue_ptr>> retired;
+
         ~src1_f16_cache_t() {
             if (buf != nullptr && stream != nullptr) {
                 sycl::free(buf, *stream);
+            }
+            for (auto & r : retired) {
+                if (r.first != nullptr && r.second != nullptr) {
+                    sycl::free(r.first, *r.second);
+                }
+            }
+        }
+
+        void ensure_cap(size_t ne_req, queue_ptr s) {
+            if (cap_ne < ne_req || stream != s) {
+                if (buf != nullptr && stream != nullptr) {
+                    // Keep prior buffers alive so previously recorded SYCL graphs
+                    // referencing them cannot hit a use-after-free or throw during capture.
+                    retired.emplace_back(buf, stream);
+                    buf    = nullptr;
+                    cap_ne = 0;
+                }
+                buf    = sycl::malloc_device<sycl::half>(ne_req, *s);
+                cap_ne = ne_req;
+                stream = s;
+                valid  = false;
             }
         }
 
@@ -841,19 +864,26 @@ struct ggml_backend_sycl_context {
         size_t       cap_sc    = 0;
         bool         valid     = false;
 
+        std::vector<std::tuple<int8_t *, float *, dpct::queue_ptr>> retired;
+
         ~src1_s8_cache_t() {
             if (stream != nullptr) {
                 if (buf_s8 != nullptr) sycl::free(buf_s8, *stream);
                 if (buf_sc != nullptr) sycl::free(buf_sc, *stream);
+            }
+            for (auto & r : retired) {
+                auto * s = std::get<2>(r);
+                if (std::get<0>(r) != nullptr) sycl::free(std::get<0>(r), *s);
+                if (std::get<1>(r) != nullptr) sycl::free(std::get<1>(r), *s);
             }
         }
 
         void ensure_cap(size_t ne_s8, size_t ne_sc, queue_ptr s) {
             if (cap_s8 < ne_s8 || cap_sc < ne_sc || stream != s) {
                 if (stream != nullptr && (buf_s8 != nullptr || buf_sc != nullptr)) {
-                    stream->wait_and_throw();
-                    if (buf_s8 != nullptr) sycl::free(buf_s8, *stream);
-                    if (buf_sc != nullptr) sycl::free(buf_sc, *stream);
+                    // Keep prior buffers alive so previously recorded SYCL graphs
+                    // referencing them cannot hit a use-after-free or throw during capture.
+                    retired.emplace_back(buf_s8, buf_sc, stream);
                     buf_s8 = nullptr;
                     buf_sc = nullptr;
                     cap_s8 = 0;

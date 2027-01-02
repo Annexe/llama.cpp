@@ -3922,17 +3922,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
                     c.src_type == (int) src1->type && c.conv_fn == (const void *) to_fp16_sycl) {
                     src1_ptr = c.buf;
                 } else {
-                    if (c.cap_ne < ne || c.stream != stream) {
-                        if (c.buf != nullptr && c.stream != nullptr) {
-                            c.stream->wait_and_throw();
-                            sycl::free(c.buf, *c.stream);
-                            c.buf    = nullptr;
-                            c.cap_ne = 0;
-                        }
-                        c.buf    = sycl::malloc_device<sycl::half>(ne, *stream);
-                        c.cap_ne = ne;
-                        c.stream = stream;
-                    }
+                    c.ensure_cap(ne, stream);
                     scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
                                                          " : converting src1 to fp16 (cached)");
                     to_fp16_sycl(src1_ddf_i, c.buf, ne, stream);
@@ -7827,17 +7817,7 @@ static bool ggml_sycl_glu_mul_mat_f16_fused(ggml_backend_sycl_context & ctx,
 
     auto & c = ctx.src1_f16_cache;
     dpct::queue_ptr stream = ctx.stream();
-    if (c.cap_ne < ne || c.stream != stream) {
-        if (c.buf != nullptr && c.stream != nullptr) {
-            c.stream->wait_and_throw();
-            sycl::free(c.buf, *c.stream);
-            c.buf    = nullptr;
-            c.cap_ne = 0;
-        }
-        c.buf    = sycl::malloc_device<sycl::half>(ne, *stream);
-        c.cap_ne = ne;
-        c.stream = stream;
-    }
+    c.ensure_cap(ne, stream);
     ggml_sycl_swiglu_to_f16(ctx, glu, c.buf);
     c.invalidate(); // glu is single-use; do not leave a cache entry keyed on unmaterialized glu->data
 
