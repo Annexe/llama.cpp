@@ -7716,7 +7716,10 @@ static bool ggml_sycl_glu_mul_mat_s8_fused(ggml_backend_sycl_context & ctx,
 static bool ggml_sycl_glu_mul_mat_f16_fused(ggml_backend_sycl_context & ctx,
                                             ggml_tensor * glu,
                                             ggml_tensor * mm) {
-#if GGML_SYCL_DNNL && defined(GGML_SYCL_F16)
+#if GGML_SYCL_DNNL
+    if (!g_ggml_sycl_fp16) {
+        return false;
+    }
     static const bool s_glu_f16_en = []() {
         const char * e = getenv("GGML_SYCL_GLU_F16_FUSE");
         return e == nullptr || atoi(e) != 0;
