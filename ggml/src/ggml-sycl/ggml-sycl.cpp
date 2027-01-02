@@ -1426,6 +1426,35 @@ static bool ggml_sycl_is_l0_discrete_gpu(int device) {
 
 static void memcpy_host_forward(sycl::queue &q_dst, sycl::queue &q_src, void *ptr_dst,
                          const void *ptr_src, size_t size) {
+    // Persistent thread-local pinned host staging buffer avoids malloc/free page faults
+    // on inter-GPU transfers (e.g. 64 MiB res_hc in Qwen4 -sm layer).
+    thread_local char *        tl_host_buf  = nullptr;
+    thread_local size_t        tl_host_cap  = 0;
+    thread_local sycl::context tl_host_ctx  = q_src.get_context();
+    thread_local bool          tl_ctx_valid = false;
+
+    const auto src_ctx = q_src.get_context();
+    if (!tl_ctx_valid || tl_host_ctx != src_ctx || tl_host_cap < size) {
+        if (tl_host_buf != nullptr && tl_ctx_valid) {
+            sycl::free(tl_host_buf, tl_host_ctx);
+            tl_host_buf = nullptr;
+            tl_host_cap = 0;
+        }
+        const size_t alloc_size = std::max<size_t>(size, 4u << 20);
+        tl_host_buf = (char *) sycl::malloc_host(alloc_size, src_ctx);
+        if (tl_host_buf != nullptr) {
+            tl_host_cap  = alloc_size;
+            tl_host_ctx  = src_ctx;
+            tl_ctx_valid = true;
+        }
+    }
+
+    if (tl_host_buf != nullptr) {
+        q_src.memcpy(tl_host_buf, (const char *)ptr_src, size).wait();
+        q_dst.memcpy((char *)ptr_dst, tl_host_buf, size).wait();
+        return;
+    }
+
     char *host_buf = (char *)malloc(size);
     if (host_buf == nullptr) {
         GGML_LOG_ERROR("%s: can't allocate %zu Bytes of memory for host staging\n", __func__, size);
