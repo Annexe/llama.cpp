@@ -919,6 +919,38 @@ struct ggml_backend_sycl_context {
             }
         }
     } src1_s8_cache;
+
+    struct src0_s8_entry_t {
+        int8_t *  buf_s8    = nullptr;
+        float *   buf_sc    = nullptr;
+        size_t    bytes     = 0;
+        ggml_type type      = GGML_TYPE_COUNT;
+        int64_t   M         = 0;
+        int64_t   K         = 0;
+        bool      reordered = false;
+        queue_ptr stream    = nullptr;
+    };
+
+    struct src0_s8_cache_t {
+        std::unordered_map<const void *, src0_s8_entry_t> entries;
+        size_t used_bytes = 0;
+
+        ~src0_s8_cache_t() {
+            clear();
+        }
+
+        void clear() {
+            for (auto & kv : entries) {
+                auto & e = kv.second;
+                if (e.stream != nullptr) {
+                    if (e.buf_s8 != nullptr) sycl::free(e.buf_s8, *e.stream);
+                    if (e.buf_sc != nullptr) sycl::free(e.buf_sc, *e.stream);
+                }
+            }
+            entries.clear();
+            used_bytes = 0;
+        }
+    } src0_s8_cache;
 };
 
 // common device functions

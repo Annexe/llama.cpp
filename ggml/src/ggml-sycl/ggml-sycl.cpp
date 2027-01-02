@@ -3767,6 +3767,93 @@ static bool ggml_sycl_w8a8_eligible(int device, const ggml_tensor * src0, bool s
     }
     return !src0_reordered || src0->view_src == nullptr;
 }
+
+bool sycl_get_mem_info(int device, size_t * free, size_t * total);
+
+static bool ggml_sycl_get_or_dequant_src0_s8_gs256(ggml_backend_sycl_context & ctx,
+                                                   const ggml_tensor * src0,
+                                                   const void * src0_dd_i,
+                                                   bool src0_reordered,
+                                                   int64_t row_diff,
+                                                   int64_t ne00,
+                                                   ggml_sycl_pool_alloc<int8_t> & tmp_s8,
+                                                   ggml_sycl_pool_alloc<float> & tmp_sc,
+                                                   const int8_t * & out_s8,
+                                                   const float * & out_sc,
+                                                   dpct::queue_ptr stream) {
+    const size_t bpr    = (size_t) (ne00 / QK_K);
+    const size_t ne0_s8 = (size_t) row_diff * (size_t) ne00;
+    const size_t ne0_sc = (size_t) row_diff * bpr;
+    const size_t need_bytes = ne0_s8 * sizeof(int8_t) + ne0_sc * sizeof(float);
+
+    static const int64_t s_cache_mb = getenv("GGML_SYCL_W8A8_S8_CACHE_MB")
+        ? (int64_t) atoll(getenv("GGML_SYCL_W8A8_S8_CACHE_MB"))
+        : -1; // auto-size from free VRAM minus headroom
+
+    if (s_cache_mb != 0 && src0_dd_i != nullptr) {
+        auto & cache = ctx.src0_s8_cache;
+        auto it = cache.entries.find(src0_dd_i);
+        if (it != cache.entries.end()) {
+            const auto & e = it->second;
+            if (e.stream == stream && e.type == src0->type && e.M == row_diff &&
+                e.K == ne00 && e.reordered == src0_reordered) {
+                out_s8 = e.buf_s8;
+                out_sc = e.buf_sc;
+                return true;
+            }
+        }
+        bool can_alloc = false;
+        if (s_cache_mb > 0) {
+            can_alloc = (cache.used_bytes + need_bytes <= (size_t) s_cache_mb * 1024u * 1024u);
+        } else {
+            size_t free_mem = 0, total_mem = 0;
+            constexpr size_t headroom = (size_t) 3072u * 1024u * 1024u; // keep 3 GiB free for KV/compute
+            if (sycl_get_mem_info(ctx.device, &free_mem, &total_mem)) {
+                can_alloc = (free_mem >= need_bytes + headroom);
+            }
+        }
+        if (can_alloc) {
+            int8_t * s8_ptr = nullptr;
+            float *  sc_ptr = nullptr;
+            try {
+                s8_ptr = sycl::malloc_device<int8_t>(ne0_s8, *stream);
+                sc_ptr = sycl::malloc_device<float>(ne0_sc, *stream);
+            } catch (...) {
+                if (s8_ptr) sycl::free(s8_ptr, *stream);
+                if (sc_ptr) sycl::free(sc_ptr, *stream);
+                s8_ptr = nullptr;
+                sc_ptr = nullptr;
+            }
+            if (s8_ptr && sc_ptr) {
+                ggml_sycl_dequantize_to_s8_gs256(src0->type, src0_dd_i, src0_reordered,
+                                                 s8_ptr, sc_ptr, row_diff, ne00, stream);
+                ggml_backend_sycl_context::src0_s8_entry_t entry;
+                entry.buf_s8    = s8_ptr;
+                entry.buf_sc    = sc_ptr;
+                entry.bytes     = need_bytes;
+                entry.type      = src0->type;
+                entry.M         = row_diff;
+                entry.K         = ne00;
+                entry.reordered = src0_reordered;
+                entry.stream    = stream;
+                cache.entries.emplace(src0_dd_i, entry);
+                cache.used_bytes += need_bytes;
+                out_s8 = s8_ptr;
+                out_sc = sc_ptr;
+                return true;
+            }
+        }
+    }
+
+    tmp_s8.alloc(ne0_s8);
+    tmp_sc.alloc(ne0_sc);
+    ggml_sycl_dequantize_to_s8_gs256(src0->type, src0_dd_i, src0_reordered,
+                                     tmp_s8.get(), tmp_sc.get(),
+                                     row_diff, ne00, stream);
+    out_s8 = tmp_s8.get();
+    out_sc = tmp_sc.get();
+    return false;
+}
 #endif
 
 inline void ggml_sycl_op_mul_mat_sycl(
@@ -3869,15 +3956,15 @@ inline void ggml_sycl_op_mul_mat_sycl(
             src1_s8_ptr = src1_s8_alloc.get();
             src1_sc_ptr = src1_sc_alloc.get();
         }
-        const size_t ne0_s8 = (size_t) row_diff * (size_t) ne00;
-        const size_t ne0_sc = (size_t) row_diff * bpr;
-        ggml_sycl_pool_alloc<int8_t> src0_s8_alloc(ctx.pool(), ne0_s8);
-        ggml_sycl_pool_alloc<float>  src0_sc_alloc(ctx.pool(), ne0_sc);
-        ggml_sycl_dequantize_to_s8_gs256(src0->type, src0_dd_i, src0_reordered,
-                                         src0_s8_alloc.get(), src0_sc_alloc.get(),
-                                         row_diff, ne00, stream);
+        const int8_t * src0_s8_ptr = nullptr;
+        const float *  src0_sc_ptr = nullptr;
+        ggml_sycl_pool_alloc<int8_t> src0_s8_alloc(ctx.pool());
+        ggml_sycl_pool_alloc<float>  src0_sc_alloc(ctx.pool());
+        ggml_sycl_get_or_dequant_src0_s8_gs256(ctx, src0, src0_dd_i, src0_reordered,
+                                               row_diff, ne00, src0_s8_alloc, src0_sc_alloc,
+                                               src0_s8_ptr, src0_sc_ptr, stream);
         DnnlGemmWrapper::row_gemm_s8_gs256(ctx, (dnnl_dim_t) row_diff, (dnnl_dim_t) src1_ncols, (dnnl_dim_t) ne00,
-                                           src0_s8_alloc.get(), src0_sc_alloc.get(),
+                                           src0_s8_ptr, src0_sc_ptr,
                                            src1_s8_ptr, src1_sc_ptr,
                                            dst_dd_i, stream);
         GGML_UNUSED(src1_ddq_i);
@@ -7770,15 +7857,15 @@ static bool ggml_sycl_glu_mul_mat_s8_fused(ggml_backend_sycl_context & ctx,
     if (const auto * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra)) {
         src0_reordered = src0_extra->optimized_feature.reorder;
     }
-    const size_t ne0_s8 = (size_t) row_diff * (size_t) ne00;
-    const size_t ne0_sc = (size_t) row_diff * bpr;
-    ggml_sycl_pool_alloc<int8_t> src0_s8_alloc(ctx.pool(), ne0_s8);
-    ggml_sycl_pool_alloc<float>  src0_sc_alloc(ctx.pool(), ne0_sc);
-    ggml_sycl_dequantize_to_s8_gs256(src0->type, src0->data, src0_reordered,
-                                     src0_s8_alloc.get(), src0_sc_alloc.get(),
-                                     row_diff, ne00, stream);
+    const int8_t * src0_s8_ptr = nullptr;
+    const float *  src0_sc_ptr = nullptr;
+    ggml_sycl_pool_alloc<int8_t> src0_s8_alloc(ctx.pool());
+    ggml_sycl_pool_alloc<float>  src0_sc_alloc(ctx.pool());
+    ggml_sycl_get_or_dequant_src0_s8_gs256(ctx, src0, src0->data, src0_reordered,
+                                           row_diff, ne00, src0_s8_alloc, src0_sc_alloc,
+                                           src0_s8_ptr, src0_sc_ptr, stream);
     DnnlGemmWrapper::row_gemm_s8_gs256(ctx, (dnnl_dim_t) row_diff, (dnnl_dim_t) src1_ncols, (dnnl_dim_t) ne00,
-                                       src0_s8_alloc.get(), src0_sc_alloc.get(),
+                                       src0_s8_ptr, src0_sc_ptr,
                                        c.buf_s8, c.buf_sc,
                                        (float *) mm->data, stream);
     return true;
