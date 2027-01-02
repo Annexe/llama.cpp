@@ -1333,7 +1333,8 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
 
 static bool fg_mmid_int8_type_ok(ggml_type t) {
     static const bool enabled = ggml_sycl_get_env("GGML_SYCL_MMID_INT8", 1) != 0;
-    return enabled && (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q8_0);
+    return enabled && (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K ||
+                       t == GGML_TYPE_Q5_1 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_MXFP4);
 }
 
 template <typename S>

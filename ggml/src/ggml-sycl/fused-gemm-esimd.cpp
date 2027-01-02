@@ -1611,6 +1611,20 @@ template <typename block_q_t, bool AOS> struct grouped_gemm_esimd_s8_kernel {
         constexpr int RG = MR / RC;
         constexpr int KPB = F::qk / GROUPED_GEMM_QK;
 
+        if constexpr (std::is_same_v<block_q_t, block_mxfp4>) {
+            slm_init<256 * sizeof(uint16_t)>();
+            simd<uint16_t, 16> lo;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                lo[i] = (uint16_t) (uint8_t) kvalues_mxfp4[i];
+            }
+#pragma unroll
+            for (int hi = 0; hi < 16; ++hi) {
+                slm_block_store<uint16_t, 16>(hi * 32, lo | (uint16_t) ((uint16_t) (uint8_t) kvalues_mxfp4[hi] << 8));
+            }
+            barrier();
+        }
+
         const int mblocks = M / MR;
         const int gid     = it.get_global_id(0);
         const int t       = gid / mblocks;
@@ -1684,12 +1698,12 @@ template <typename block_q_t, bool AOS> struct grouped_gemm_esimd_s8_kernel {
 
             auto row_group = [&](auto gc) SYCL_ESIMD_FUNCTION {
                 constexpr int g = decltype(gc)::value;
-                simd<uint32_t, RC * 8> qg = r.q.template select<RC * 8, 1>(g * RC * 8);
                 if constexpr (std::is_same_v<block_q_t, block_q4_K> || std::is_same_v<block_q_t, block_q5_K>) {
-                    simd<int8_t, RC * 32> a = qg.template bit_cast_view<int8_t>();
-                    simd<float, RC * NW>  da_rep =
+                    simd<uint32_t, RC * 8> qg = r.q.template select<RC * 8, 1>(g * RC * 8);
+                    simd<int8_t, RC * 32>  a  = qg.template bit_cast_view<int8_t>();
+                    simd<float, RC * NW>   da_rep =
                         r.d.template select<RC, 1>(g * RC).template replicate_vs_w_hs<RC, 1, NW, 0>(0);
-                    simd<float, RC * NW>  ma_rep =
+                    simd<float, RC * NW>   ma_rep =
                         r.m.template select<RC, 1>(g * RC).template replicate_vs_w_hs<RC, 1, NW, 0>(0);
 #pragma unroll
                     for (int nt = 0; nt < NT; ++nt) {
@@ -1699,10 +1713,76 @@ template <typename block_q_t, bool AOS> struct grouped_gemm_esimd_s8_kernel {
                         acc[g][nt] -= ma_rep * sbx[nt].template replicate<RC>();
                     }
                 } else if constexpr (std::is_same_v<block_q_t, block_q8_0>) {
-                    simd<int8_t, RC * 32> a  = qg.template bit_cast_view<int8_t>();
-                    simd<uint16_t, RC>    dh = r.d.template select<RC, 1>(g * RC);
-                    simd<float, RC>       da = simd<sycl::half, RC>(dh.template bit_cast_view<sycl::half>());
-                    simd<float, RC * NW>  da_rep = da.template replicate_vs_w_hs<RC, 1, NW, 0>(0);
+                    simd<uint32_t, RC * 8> qg = r.q.template select<RC * 8, 1>(g * RC * 8);
+                    simd<int8_t, RC * 32>  a  = qg.template bit_cast_view<int8_t>();
+                    simd<uint16_t, RC>     dh = r.d.template select<RC, 1>(g * RC);
+                    simd<float, RC>        da = simd<sycl::half, RC>(dh.template bit_cast_view<sycl::half>());
+                    simd<float, RC * NW>   da_rep = da.template replicate_vs_w_hs<RC, 1, NW, 0>(0);
+#pragma unroll
+                    for (int nt = 0; nt < NT; ++nt) {
+                        simd<int8_t, 8 * NW * 4> bh = b[nt].template bit_cast_view<int8_t>();
+                        simd<int32_t, RC * NW>   ia = xmx::dpas<8, RC, int32_t>(bh, a);
+                        acc[g][nt] += simd<float, RC * NW>(ia) * (da_rep * db[nt].template replicate<RC>());
+                    }
+                } else if constexpr (std::is_same_v<block_q_t, block_q6_K>) {
+                    // Q6_K has signed 6-bit codes (q - 32) and two 16-element sub-scales (d0, d1) per 32-K step.
+                    // Xe2 INT8 DPAS requires SystolicDepth=8, so zero-mask each half for exact d0/d1 scaling.
+                    simd<uint32_t, RC * 8> qg = r.q.template select<RC * 8, 1>(g * RC * 8);
+                    simd<int8_t, RC * 32>  a_all =
+                        simd<uint8_t, RC * 32>(qg.template bit_cast_view<uint8_t>()) - uint8_t(32);
+                    simd<int8_t, RC * 32>  a_lo = 0;
+                    simd<int8_t, RC * 32>  a_hi = 0;
+                    auto am    = a_all.template bit_cast_view<int8_t, RC, 32>();
+                    auto am_lo = a_lo.template bit_cast_view<int8_t, RC, 32>();
+                    auto am_hi = a_hi.template bit_cast_view<int8_t, RC, 32>();
+                    am_lo.template select<RC, 1, 16, 1>(0, 0)  = am.template select<RC, 1, 16, 1>(0, 0);
+                    am_hi.template select<RC, 1, 16, 1>(0, 16) = am.template select<RC, 1, 16, 1>(0, 16);
+                    simd<float, RC * NW>  d0_rep =
+                        r.d0.template select<RC, 1>(g * RC).template replicate_vs_w_hs<RC, 1, NW, 0>(0);
+                    simd<float, RC * NW>  d1_rep =
+                        r.d1.template select<RC, 1>(g * RC).template replicate_vs_w_hs<RC, 1, NW, 0>(0);
+#pragma unroll
+                    for (int nt = 0; nt < NT; ++nt) {
+                        simd<int8_t, 8 * NW * 4> bh  = b[nt].template bit_cast_view<int8_t>();
+                        simd<int32_t, RC * NW>   ia0 = xmx::dpas<8, RC, int32_t>(bh, a_lo);
+                        simd<int32_t, RC * NW>   ia1 = xmx::dpas<8, RC, int32_t>(bh, a_hi);
+                        acc[g][nt] += (simd<float, RC * NW>(ia0) * d0_rep + simd<float, RC * NW>(ia1) * d1_rep) *
+                                      db[nt].template replicate<RC>();
+                    }
+                } else if constexpr (std::is_same_v<block_q_t, block_q5_1>) {
+                    // Q5_1 has unsigned 5-bit codes [0..31] and positive min +m (same b_meta sum_q as Q4_K/Q5_K).
+                    simd<uint32_t, RC * 4>  q4 = r.q.template select<RC * 4, 1>(g * RC * 4);
+                    simd<uint32_t, RC>      qh = r.qh.template select<RC, 1>(g * RC);
+                    simd<uint32_t, RC * 16> qb = q4.template bit_cast_view<uint8_t>();
+                    auto h_all = grouped_gemm_esimd::bit_codes(qh, 4);
+                    simd<uint32_t, RC * 16> hlo = h_all.template select<RC * 16, 1>(0);
+                    simd<uint32_t, RC * 16> hhi = h_all.template select<RC * 16, 1>(RC * 16);
+                    simd<int8_t, RC * 32> a;
+                    auto am = a.template bit_cast_view<int8_t, RC, 32>();
+                    am.template select<RC, 1, 16, 1>(0, 0)  = simd<int8_t, RC * 16>((qb & 0x0Fu) | hlo);
+                    am.template select<RC, 1, 16, 1>(0, 16) = simd<int8_t, RC * 16>((qb >> 4) | hhi);
+                    simd<float, RC * NW> da_rep =
+                        r.d.template select<RC, 1>(g * RC).template replicate_vs_w_hs<RC, 1, NW, 0>(0);
+                    simd<float, RC * NW> ma_rep =
+                        r.m.template select<RC, 1>(g * RC).template replicate_vs_w_hs<RC, 1, NW, 0>(0);
+#pragma unroll
+                    for (int nt = 0; nt < NT; ++nt) {
+                        simd<int8_t, 8 * NW * 4> bh = b[nt].template bit_cast_view<int8_t>();
+                        simd<int32_t, RC * NW>   ia = xmx::dpas<8, RC, int32_t>(bh, a);
+                        acc[g][nt] += simd<float, RC * NW>(ia) * (da_rep * db[nt].template replicate<RC>());
+                        acc[g][nt] += ma_rep * sbx[nt].template replicate<RC>();
+                    }
+                } else if constexpr (std::is_same_v<block_q_t, block_mxfp4>) {
+                    // MXFP4 values are exact signed integers in {-12..+12} scaled by e8m0_half(e), no min term.
+                    simd<uint32_t, RC * 4>  q4    = r.q.template select<RC * 4, 1>(g * RC * 4);
+                    simd<uint32_t, RC * 16> off   = simd<uint32_t, RC * 16>(q4.template bit_cast_view<uint8_t>()) * 2u;
+                    simd<uint16_t, RC * 16> pairs = slm_gather<uint16_t, RC * 16>(off);
+                    simd<int8_t, RC * 32>   a;
+                    auto am = a.template bit_cast_view<int8_t, RC, 32>();
+                    am.template select<RC, 1, 16, 1>(0, 0)  = simd<int8_t, RC * 16>(simd<uint8_t, RC * 16>(pairs & 0xFFu));
+                    am.template select<RC, 1, 16, 1>(0, 16) = simd<int8_t, RC * 16>(simd<uint8_t, RC * 16>(pairs >> 8));
+                    simd<float, RC * NW> da_rep =
+                        r.d.template select<RC, 1>(g * RC).template replicate_vs_w_hs<RC, 1, NW, 0>(0);
 #pragma unroll
                     for (int nt = 0; nt < NT; ++nt) {
                         simd<int8_t, 8 * NW * 4> bh = b[nt].template bit_cast_view<int8_t>();
@@ -1757,6 +1837,8 @@ bool ggml_sycl_grouped_gemm_esimd_s8(const char *                        src0_dd
         return false;
     } else {
         using A = grouped_gemm_xe2;
+        using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
+        reordered = reordered || F::plain;
         if (!grouped_gemm_esimd_shape_ok<block_q_t, A>(M, K, reordered) ||
             !grouped_gemm_esimd_weights_ok(src0_dd, expert_stride, reordered && A::L2D) ||
             ((uintptr_t) packed_b % 64) != 0 || ((uintptr_t) b_meta % 16) != 0 ||
@@ -1782,7 +1864,10 @@ bool ggml_sycl_grouped_gemm_esimd_s8(const char *                        src0_dd
         int64_t, dpct::queue_ptr);
 GROUPED_GEMM_ESIMD_S8_INSTANCE(block_q4_K)
 GROUPED_GEMM_ESIMD_S8_INSTANCE(block_q5_K)
+GROUPED_GEMM_ESIMD_S8_INSTANCE(block_q6_K)
+GROUPED_GEMM_ESIMD_S8_INSTANCE(block_q5_1)
 GROUPED_GEMM_ESIMD_S8_INSTANCE(block_q8_0)
+GROUPED_GEMM_ESIMD_S8_INSTANCE(block_mxfp4)
 #endif // GGML_SYCL_GROUPED_GEMM_ESIMD_NW == 16
 
 // the dense kernel is Xe2 / Xe-HPC only (2D block loads): built in the 16-wide translation unit alone, so

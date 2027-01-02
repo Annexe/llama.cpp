@@ -59,7 +59,10 @@ template <typename block_q_t>
 constexpr bool ggml_sycl_grouped_gemm_esimd_s8_has =
     std::is_same_v<block_q_t, block_q4_K> ||
     std::is_same_v<block_q_t, block_q5_K> ||
-    std::is_same_v<block_q_t, block_q8_0>;
+    std::is_same_v<block_q_t, block_q6_K> ||
+    std::is_same_v<block_q_t, block_q5_1> ||
+    std::is_same_v<block_q_t, block_q8_0> ||
+    std::is_same_v<block_q_t, block_mxfp4>;
 
 template <typename block_q_t, int NW>
 bool ggml_sycl_grouped_gemm_esimd_s8(const char * src0_dd, size_t expert_stride,
