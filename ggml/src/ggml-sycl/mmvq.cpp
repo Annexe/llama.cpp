@@ -2175,7 +2175,8 @@ static bool ggml_sycl_mul_mat_vec_q_xmx(int                 device,
     }
 
     // rows under 64 bytes use the variant without 2D block loads, it is not built for the widest tile
-    const bool short_rows = ne00 < 4 * QK_K;
+    // Q8_0 has 1-byte qs elements (row pitch == ne00), so only ne00 < 64 is genuinely short
+    const bool short_rows = src0->type == GGML_TYPE_Q8_0 ? (ne00 < 64) : (ne00 < 4 * QK_K);
     if (short_rows && src1_ncols > 8) {
         return false;
     }
