@@ -1148,6 +1148,104 @@ static void gdn_prepare(dpct::queue_ptr stream, gdn_chunk_args a, int64_t n_seqs
     });
 }
 
+template <int S_v, int C>
+static void gdn_replay_state_only_sycl(const float *         curr_state,
+                                       float *               out_state,
+                                       int64_t               H,
+                                       const sycl::uint3     neqk1_magic,
+                                       const gdn_replay_args rep) {
+    auto           item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const uint32_t h_idx    = item_ct1.get_group(2);
+    const uint32_t sequence = item_ct1.get_group(1);
+    const int      lane     = item_ct1.get_local_id(2);
+    const int      warp     = item_ct1.get_group(0) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
+    const int      col0     = warp * C;
+    const uint32_t iq1      = fastmodulo(h_idx, neqk1_magic);
+
+    const int64_t offset = (sequence * H + h_idx) * S_v * S_v;
+    curr_state += offset;
+    out_state  += offset;
+
+    constexpr int warp_size = ggml_sycl_get_physical_warp_size() < S_v ? ggml_sycl_get_physical_warp_size() : S_v;
+    constexpr int rows_per_lane = (S_v + warp_size - 1) / warp_size;
+    float s_shard[C][rows_per_lane];
+#pragma unroll
+    for (int c = 0; c < C; c++) {
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            const int i = r * warp_size + lane;
+            s_shard[c][r] = curr_state[(col0 + c) * S_v + i];
+        }
+    }
+
+    const int     n_r = rep.n_rep[sequence];
+    const float * pk  = rep.pk  + sequence * rep.sk3 + iq1   * rep.sk1 + lane;
+    const float * pv  = rep.pv  + sequence * rep.sv3 + h_idx * rep.sv1 + col0;
+    const float * pgb = rep.pgb + sequence * rep.sg3 + h_idx * rep.sg1;
+
+    for (int t = 0; t < n_r; t++) {
+        const float * g_t      = pgb + t * rep.sg2;
+        const float   beta_val = pgb[(rep.n_pend + t) * rep.sg2];
+        const float   g_val    = sycl::native::exp(*g_t);
+
+        float k_reg[rows_per_lane];
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            k_reg[r] = pk[t * rep.sk2 + r * warp_size];
+        }
+
+#pragma unroll
+        for (int c = 0; c < C; c++) {
+            float kv_shard = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                kv_shard += s_shard[c][r] * k_reg[r];
+            }
+            const float kv_col    = warp_reduce_sum<warp_size>(kv_shard);
+            const float delta_col = (pv[t * rep.sv2 + c] - g_val * kv_col) * beta_val;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                s_shard[c][r] = g_val * s_shard[c][r] + k_reg[r] * delta_col;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int c = 0; c < C; c++) {
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            const int i = r * warp_size + lane;
+            out_state[(col0 + c) * S_v + i] = s_shard[c][r];
+        }
+    }
+}
+
+template <int S_v>
+static void launch_gdn_replay_state_only(const float *         s_d,
+                                         float *               s_mid,
+                                         int64_t               H,
+                                         int64_t               n_seqs,
+                                         int64_t               neqk1,
+                                         const gdn_replay_args & rep,
+                                         dpct::queue_ptr       stream) {
+    const int warp_size = ggml_sycl_info().devices[ggml_sycl_get_device()].warp_size;
+    const sycl::uint3 neqk1_magic = init_fastdiv_values(neqk1);
+    auto launch = [&](auto c_c) {
+        constexpr int C = decltype(c_c)::value;
+        dpct::dim3 grid_dims(H, n_seqs, S_v / (C * gdn_warps));
+        dpct::dim3 block_dims(warp_size <= S_v ? warp_size : S_v, gdn_warps, 1);
+        stream->parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
+                             [=](sycl::nd_item<3> /*item_ct1*/) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                                 gdn_replay_state_only_sycl<S_v, C>(s_d, s_mid, H, neqk1_magic, rep);
+                             });
+    };
+    if (H * n_seqs * S_v / gdn_cols_wide >= 1024) {
+        launch(std::integral_constant<int, gdn_cols_wide>{});
+    } else {
+        launch(std::integral_constant<int, 1>{});
+    }
+}
+
 template <int S_v>
 static bool gdn_chunked(ggml_backend_sycl_context & ctx, gdn_chunk_args a, int64_t n_seqs, const float * s_d,
                         float * dst_d, float * state_d, float scale) {
@@ -1336,12 +1434,32 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
     }
 
 #ifdef GGML_SYCL_SUPPORT_XMX
-    if (src_pk == nullptr && !keep_rs && !kda && (S_v == 128 || S_v == 64) && n_tokens > 1) {
-        gdn_chunk_args a = { q_d, k_d, v_d, g_d, b_d, sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3,
-                             sb1, sb2, sb3, neqk1, rq3, H, n_tokens };
-        if (S_v == 128 ? gdn_chunked<128>(ctx, a, n_seqs, s_d, dst_d, state_d, scale) :
-                         gdn_chunked<64>(ctx, a, n_seqs, s_d, dst_d, state_d, scale)) {
-            return;
+    if (!keep_rs && !rep.keep && !kda && rep.st[0] == nullptr && (S_v == 128 || S_v == 64) && n_tokens > 1) {
+        const float * chunk_s_d = s_d;
+        ggml_sycl_pool_alloc<float> s_mid_alloc(ctx.pool());
+        if (src_pk != nullptr) {
+            // Replay the few pending rs_replay tokens into a scratch state so prefill
+            // still runs the fast XMX chunked WY path instead of falling back to SPMD.
+            const int64_t bh         = n_seqs * H;
+            const int     min_tokens = bh <= 5 || bh >= 24 ? 320 : bh >= 12 ? 448 : 1024;
+            const auto &  dev_info   = ggml_sycl_info().devices[ctx.device];
+            if (n_tokens >= min_tokens && dev_info.gdn_xmx_combo >= 0) {
+                float * s_mid = s_mid_alloc.alloc((size_t) n_seqs * H * S_v * S_v);
+                if (S_v == 128) {
+                    launch_gdn_replay_state_only<128>(s_d, s_mid, H, n_seqs, neqk1, rep, stream);
+                } else {
+                    launch_gdn_replay_state_only<64>(s_d, s_mid, H, n_seqs, neqk1, rep, stream);
+                }
+                chunk_s_d = s_mid;
+            }
+        }
+        if (src_pk == nullptr || chunk_s_d != s_d) {
+            gdn_chunk_args a = { q_d, k_d, v_d, g_d, b_d, sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3,
+                                 sb1, sb2, sb3, neqk1, rq3, H, n_tokens };
+            if (S_v == 128 ? gdn_chunked<128>(ctx, a, n_seqs, chunk_s_d, dst_d, state_d, scale) :
+                             gdn_chunked<64>(ctx, a, n_seqs, chunk_s_d, dst_d, state_d, scale)) {
+                return;
+            }
         }
     }
 #endif
