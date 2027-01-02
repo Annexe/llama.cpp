@@ -6176,8 +6176,8 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
     }
 #endif
 
-    // with DMMV prioritised the unfused path would not have gone through mmvq at all
-    if (g_ggml_sycl_prioritize_dmmv) {
+    // with DMMV prioritised the unfused path would not have gone through mmvq at all (single-column only)
+    if (g_ggml_sycl_prioritize_dmmv && act->ne[1] == 1) {
         return false;
     }
 
