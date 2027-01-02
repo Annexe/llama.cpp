@@ -1201,8 +1201,9 @@ static void rms_norm_add_rms_norm_f32_sycl(const float * x,
                                            const float   eps2,
                                            queue_ptr     stream,
                                            int           device) {
-    const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
-    GGML_ASSERT(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
+    const int wg_small        = rms_norm_wg_size(device);
+    const int work_group_size = (nrows >= 16 && ncols <= 8 * wg_small) ? wg_small : ggml_sycl_info().max_work_group_sizes[device];
+    GGML_ASSERT(work_group_size % WARP_SIZE == 0);
     const sycl::range<3> global_dims(1, 1, nrows);
     const sycl::range<3> block_dims(1, 1, work_group_size);
     stream->submit([&](sycl::handler & cgh) {
