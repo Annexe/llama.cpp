@@ -8300,7 +8300,7 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
         }
     }
     if (ggml_sycl_info().active_device_count > 1) {
-        static const int min_nodes_mgpu = ggml_sycl_get_env("GGML_SYCL_GRAPH_MIN_NODES", 16);
+        static const int min_nodes_mgpu = ggml_sycl_get_env("GGML_SYCL_GRAPH_MIN_NODES", 64);
         if (n_runnable < min_nodes_mgpu) {
             return false;
         }
