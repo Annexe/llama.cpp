@@ -195,36 +195,62 @@ public:
         auto stream = ctx.stream_dnnl(q);
         auto eng = ctx.engine_dnnl(q);
 
+        const ggml_backend_sycl_context::dnnl_s8_matmul_key key{
+            eng.get(), ctx.device, static_cast<int>(m), static_cast<int>(n), static_cast<int>(k)
+        };
+
+        std::optional<ggml_backend_sycl_context::dnnl_matmul_entry> entry;
+        {
+            std::lock_guard<std::mutex> lock(ctx.dnnl_gemm_cache_mtx);
+            auto it = ctx.dnnl_s8_gemm_cache.find(key);
+            if (it != ctx.dnnl_s8_gemm_cache.end()) {
+                entry = it->second;
+            }
+        }
+
         // oneDNN requires group scales in ab layout ({K/256, M}, stride {M, 1})
         auto src_md    = dnnl::memory::desc({ n, k }, dt::s8, tag::ab);
         auto wei_md    = dnnl::memory::desc({ k, m }, dt::s8, { 1, k });
-        auto dst_md    = dnnl::memory::desc({ n, m }, dt::f32, tag::ab);
         auto src_sc_md = dnnl::memory::desc({ n, k / QK_K }, dt::f32, tag::ab);
         auto wei_sc_md = dnnl::memory::desc({ k / QK_K, m }, dt::f32, tag::ab);
 
-        dnnl::primitive_attr attr;
-        attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-        if (g_ggml_sycl_dnn_deterministic) {
-            attr.set_deterministic(true);
+        if (!entry) {
+            auto dst_md = dnnl::memory::desc({ n, m }, dt::f32, tag::ab);
+
+            dnnl::primitive_attr attr;
+            attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+            if (g_ggml_sycl_dnn_deterministic) {
+                attr.set_deterministic(true);
+            }
+            attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1), { QK_K, 1 }, dt::f32);
+            attr.set_scales(DNNL_ARG_SRC,     (1 << 0) | (1 << 1), { 1, QK_K }, dt::f32);
+
+            auto matmul_pd = dnnl::matmul::primitive_desc(eng, src_md, wei_md, dst_md, attr);
+            ggml_backend_sycl_context::dnnl_matmul_entry e{
+                matmul_pd, dnnl::matmul(matmul_pd), matmul_pd.scratchpad_desc().get_size()
+            };
+            {
+                std::lock_guard<std::mutex> lock(ctx.dnnl_gemm_cache_mtx);
+                if (ctx.dnnl_s8_gemm_cache.size() >= 512) {
+                    ctx.dnnl_s8_gemm_cache.clear();
+                }
+                ctx.dnnl_s8_gemm_cache.emplace(key, e);
+            }
+            entry = std::move(e);
         }
-        attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1), { QK_K, 1 }, dt::f32);
-        attr.set_scales(DNNL_ARG_SRC,     (1 << 0) | (1 << 1), { 1, QK_K }, dt::f32);
 
-        auto matmul_pd   = dnnl::matmul::primitive_desc(eng, src_md, wei_md, dst_md, attr);
-        auto matmul_prim = dnnl::matmul(matmul_pd);
-
-        const auto scratchpad_md = matmul_pd.scratchpad_desc();
+        const auto scratchpad_md = entry->pd.scratchpad_desc();
         ggml_sycl_pool_alloc<uint8_t> scratchpad(ctx.pool());
-        void * scratchpad_ptr = scratchpad_md.get_size() > 0 ? scratchpad.alloc(scratchpad_md.get_size()) : nullptr;
+        void * scratchpad_ptr = entry->scratchpad_bytes > 0 ? scratchpad.alloc(entry->scratchpad_bytes) : nullptr;
 
         dnnl::memory src_mem(src_md, eng, const_cast<int8_t *>(b_s8));
         dnnl::memory wei_mem(wei_md, eng, const_cast<int8_t *>(a_s8));
-        dnnl::memory dst_mem(matmul_pd.dst_desc(), eng, c);
+        dnnl::memory dst_mem(entry->pd.dst_desc(), eng, c);
         dnnl::memory src_sc_mem(src_sc_md, eng, const_cast<float *>(b_sc_ab));
         dnnl::memory wei_sc_mem(wei_sc_md, eng, const_cast<float *>(a_sc_ab));
         dnnl::memory scratchpad_mem(scratchpad_md, eng, scratchpad_ptr);
 
-        matmul_prim.execute(stream, {
+        entry->prim.execute(stream, {
             { DNNL_ARG_SRC,                      src_mem },
             { DNNL_ARG_WEIGHTS,                  wei_mem },
             { DNNL_ARG_DST,                      dst_mem },
