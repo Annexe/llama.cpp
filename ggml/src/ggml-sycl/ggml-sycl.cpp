@@ -8406,7 +8406,9 @@ static void ggml_backend_sycl_event_wait(ggml_backend_t backend, ggml_backend_ev
     sycl::event* sycl_event = static_cast<sycl::event*>(event->context);
 
     if (ggml_backend_is_sycl(backend)) {
-        SYCL_CHECK(CHECK_TRY_ERROR(sycl_event->wait()));
+        ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
+        queue_ptr stream = sycl_ctx->stream();
+        SYCL_CHECK(CHECK_TRY_ERROR(stream->ext_oneapi_submit_barrier({ *sycl_event })));
     } else
         GGML_ABORT("fatal error");
 } catch (sycl::exception const& exc) {
