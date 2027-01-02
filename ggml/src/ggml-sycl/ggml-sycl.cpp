@@ -6507,14 +6507,36 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     }
 #endif
 
-    ggml_sycl_pool_alloc<char> src1_q8_alloc(ctx.pool(),
-        (size_t) ne11 * ne12 * src1_padded_cols * sizeof(block_q8_1) / QK8_1);
-    char * src1_ddq = src1_q8_alloc.get();
+    ggml_sycl_pool_alloc<char> src1_q8_alloc(ctx.pool());
+    char * src1_ddq = nullptr;
     if (use_reorder) {
-        quantize_row_q8_1_sycl<quantize_and_reorder_q8_1_soa>(
-            (const float *) src1->data, src1_ddq, (int) ne10, (int) (ne11 * ne12),
-            src1_padded_cols, stream);
+        auto & c = ctx.src1_q8_soa_cache;
+        const size_t q_bytes = (size_t) ne11 * ne12 * src1_padded_cols * sizeof(block_q8_1) / QK8_1;
+        if (q_bytes > 0 && q_bytes <= (64u << 20)) {
+            if (c.valid && c.stream == stream && c.src_ptr == (const float *) src1->data &&
+                c.ne10 == (int) ne10 && c.nrows1 == (int) (ne11 * ne12) && c.padded == src1_padded_cols) {
+                src1_ddq = c.buf;
+            } else {
+                c.ensure_cap(q_bytes, stream);
+                quantize_row_q8_1_sycl<quantize_and_reorder_q8_1_soa>(
+                    (const float *) src1->data, c.buf, (int) ne10, (int) (ne11 * ne12),
+                    src1_padded_cols, stream);
+                c.src_ptr = (const float *) src1->data;
+                c.ne10    = (int) ne10;
+                c.nrows1  = (int) (ne11 * ne12);
+                c.padded  = src1_padded_cols;
+                c.valid   = true;
+                src1_ddq  = c.buf;
+            }
+        } else {
+            src1_ddq = src1_q8_alloc.alloc(ctx.pool(), q_bytes);
+            quantize_row_q8_1_sycl<quantize_and_reorder_q8_1_soa>(
+                (const float *) src1->data, src1_ddq, (int) ne10, (int) (ne11 * ne12),
+                src1_padded_cols, stream);
+        }
     } else {
+        src1_ddq = src1_q8_alloc.alloc(ctx.pool(),
+            (size_t) ne11 * ne12 * src1_padded_cols * sizeof(block_q8_1) / QK8_1);
         quantize_row_q8_1_sycl<quantize_q8_1>(
             (const float *) src1->data, src1_ddq, (int) ne10, (int) (ne11 * ne12),
             src1_padded_cols, stream);
