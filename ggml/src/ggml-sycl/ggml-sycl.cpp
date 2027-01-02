@@ -838,7 +838,9 @@ inline void free_aligned_mem_host(void * memblock) {
 
 struct ggml_backend_sycl_buffer_context {
     // pinned staging for uploads; the host fills one slot while the previous one transfers
-    static constexpr size_t staging_slot_size = 8*1024*1024;
+    static constexpr size_t staging_slot_size       = 8*1024*1024;
+    static constexpr size_t small_staging_slot_size = 4096;
+    static constexpr int    small_staging_n_slots   = 64;
 
     struct host_staging {
         void * data = nullptr;
@@ -854,6 +856,7 @@ struct ggml_backend_sycl_buffer_context {
     optimize_feature opt_feature;
     std::vector<ggml_tensor_extra_gpu *> tensor_extras;
     host_staging staging;
+    host_staging small_staging;
     // pinned block for get_tensor, one slot per download worker
     char * download_staging = nullptr;
     bool is_usm_system;
@@ -867,16 +870,20 @@ struct ggml_backend_sycl_buffer_context {
 
     // waits for every queued upload, then releases the pinned block
     void drop_host_staging() {
-        for (size_t i = 0; i < staging.submitted.size(); ++i) {
-            if (staging.submitted[i]) {
-                staging.events[i].wait_and_throw();
-                staging.submitted[i] = false;
+        auto drop = [&](host_staging & st) {
+            for (size_t i = 0; i < st.submitted.size(); ++i) {
+                if (st.submitted[i]) {
+                    st.events[i].wait_and_throw();
+                    st.submitted[i] = false;
+                }
             }
-        }
-        if (staging.data != nullptr) {
-            sycl::free(staging.data, *stream);
-            staging.data = nullptr;
-        }
+            if (st.data != nullptr) {
+                sycl::free(st.data, *stream);
+                st.data = nullptr;
+            }
+        };
+        drop(staging);
+        drop(small_staging);
     }
 
     ~ggml_backend_sycl_buffer_context() {
@@ -999,6 +1006,19 @@ static bool ggml_sycl_buffer_init_staging(ggml_backend_sycl_buffer_context * ctx
     return ctx->staging.data != nullptr;
 }
 
+// allocates the pinned small-upload ring (64 x 4 KiB) on first use
+static bool ggml_sycl_buffer_init_small_staging(ggml_backend_sycl_buffer_context * ctx) {
+    if (g_ggml_sycl_upload_staging_slots > 0 && ctx->small_staging.data == nullptr) {
+        const size_t total = (size_t) ctx->small_staging_n_slots * ctx->small_staging_slot_size;
+        ctx->small_staging.data = sycl::malloc_host(total, *ctx->stream);
+        if (ctx->small_staging.data != nullptr) {
+            ctx->small_staging.events.resize(ctx->small_staging_n_slots);
+            ctx->small_staging.submitted.assign(ctx->small_staging_n_slots, false);
+        }
+    }
+    return ctx->small_staging.data != nullptr;
+}
+
 static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                 ggml_tensor *tensor,
                                                 const void *data, size_t offset,
@@ -1012,6 +1032,22 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
     if (base->extra != nullptr) {
         static_cast<ggml_tensor_extra_gpu *>(base->extra)->optimized_feature.reorder = false;
+    }
+
+    // small inputs (tokens, pos, masks, kv_rows, etc.) use a 64-slot 4 KiB ring so
+    // >4 tiny set_input() calls per token never stall on the 4-slot 8 MiB ring
+    if (size > 0 && size <= ctx->small_staging_slot_size && ggml_sycl_buffer_init_small_staging(ctx)) {
+        auto &    st   = ctx->small_staging;
+        const int slot = st.next;
+        st.next = (st.next + 1) % (int) st.submitted.size();
+        if (st.submitted[slot]) {
+            st.events[slot].wait_and_throw();
+        }
+        void * stage = (char *) st.data + (size_t) slot * ctx->small_staging_slot_size;
+        memcpy(stage, data, size);
+        st.events[slot] = ctx->stream->memcpy((char *) tensor->data + offset, stage, size);
+        st.submitted[slot] = true;
+        return;
     }
 
     // copy through pinned memory so the device never reads mmap()ed pages directly
